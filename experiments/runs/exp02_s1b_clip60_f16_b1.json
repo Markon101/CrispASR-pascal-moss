@@ -1,0 +1,166 @@
+{
+  "exp_id": "exp02_s1b_clip60_f16_b1",
+  "label": "Stage1b F16 b=1",
+  "timestamp_utc": "2026-12-03T21:03:51.440943+00:00",
+  "audio": "/tmp/pascal_bench_clip60.wav",
+  "model": "moss-transcribe-diarize-0.9b-f16.gguf",
+  "quant_tag": "f16",
+  "beam_size": 1,
+  "chunk_seconds": 52,
+  "chunk_overlap": 4,
+  "env_overrides": [],
+  "timing": {
+    "wall_s": 5.0474,
+    "wall_realtime_x": 11.89,
+    "backend_total_s": 4.37,
+    "backend_realtime_x": 13.7,
+    "stages_ms": {
+      "encoder": 625.59,
+      "adaptor": 9.79,
+      "prefill": 209.91,
+      "decode": 3513.24,
+      "total": 4366.77
+    },
+    "mel_stft_ms": 14.37,
+    "mel_proj_ms": 18.95,
+    "mel_total_ms": 33.32,
+    "total_generated_tokens": 582,
+    "decode_steps_est": 580,
+    "decode_ms_per_tok": 6.057,
+    "decode_tok_per_s": 165.1,
+    "est_decode_bw_gbs": 208.4,
+    "est_decode_bw_pct_peak": 43.1
+  },
+  "gpu_telemetry": {
+    "baseline_vram_mib": 1022.0,
+    "peak_vram_total_mib": 3765.0,
+    "peak_vram_delta_mib": 2743.0,
+    "gpu_util_pct": {
+      "mean": 87.17,
+      "p50": 99.0,
+      "p95": 99.0,
+      "max": 99.0,
+      "min": 0.0,
+      "n": 76
+    },
+    "mem_ctrl_util_pct": {
+      "mean": 48.36,
+      "p50": 63.0,
+      "p95": 64.0,
+      "max": 64.0,
+      "min": 0.0,
+      "n": 76
+    },
+    "power_w": {
+      "mean": 200.99,
+      "p50": 216.76,
+      "p95": 254.58,
+      "max": 266.31,
+      "min": 74.64,
+      "n": 76
+    },
+    "temp_c": {
+      "mean": 60.75,
+      "p50": 61.0,
+      "p95": 63.0,
+      "max": 63.0,
+      "min": 55.0,
+      "n": 76
+    },
+    "sm_mhz": {
+      "mean": 1876.71,
+      "p50": 1885.0,
+      "p95": 1885.0,
+      "max": 1898.0,
+      "min": 1809.0,
+      "n": 76
+    },
+    "mem_mhz": {
+      "mean": 5031.47,
+      "p50": 5005.0,
+      "p95": 5005.0,
+      "max": 5508.0,
+      "min": 5005.0,
+      "n": 76
+    }
+  },
+  "cpu_telemetry": {
+    "proc_cpu_pct": {
+      "mean": 107.63,
+      "p50": 99.83,
+      "p95": 124.91,
+      "max": 346.99,
+      "min": 30.95,
+      "n": 75
+    },
+    "sys_cpu_pct": {
+      "mean": 20.54,
+      "p50": 19.61,
+      "p95": 24.56,
+      "max": 50.0,
+      "min": 7.69,
+      "n": 76
+    },
+    "per_core_pct": {
+      "cpu0": {
+        "mean": 11.3,
+        "max": 66.7
+      },
+      "cpu1": {
+        "mean": 5.6,
+        "max": 57.1
+      },
+      "cpu2": {
+        "mean": 30.4,
+        "max": 100.0
+      },
+      "cpu3": {
+        "mean": 9.9,
+        "max": 50.0
+      },
+      "cpu4": {
+        "mean": 11.1,
+        "max": 50.0
+      },
+      "cpu5": {
+        "mean": 9.4,
+        "max": 38.5
+      },
+      "cpu6": {
+        "mean": 62.5,
+        "max": 100.0
+      },
+      "cpu7": {
+        "mean": 19.7,
+        "max": 100.0
+      }
+    },
+    "peak_rss_mib": 2032.5,
+    "peak_threads": 11,
+    "mel_stft_threads": [
+      8,
+      8,
+      8
+    ],
+    "mel_proj_threads": [
+      8,
+      8,
+      8
+    ]
+  },
+  "ggml_notes": {
+    "cuda_graph_disabled_arch": false,
+    "cuda_graph_pascal_enabled": false,
+    "cuda_graph_notes": [],
+    "step_cache_notes": []
+  },
+  "parity": {
+    "exact_match": true,
+    "word_similarity_pct": 100.0,
+    "cand_words": 207,
+    "ref_words": 207,
+    "cand_speaker_turns": 16,
+    "ref_speaker_turns": 16
+  },
+  "transcript": "(Speaker 2) Over the weekend, Nvidia's leather-loving co-founder and CEO Jensen Wong sent out an email (Speaker 2) to all 42,000 of his employees declaring that he had been unfaithful to his wife. (Speaker 2) Now, normally, that would be a personal problem for him to figure out with his family, (Speaker 2) and potentially a very expensive lawyer. (Speaker 2) But US intelligence believes the woman involved works for the China's Ministry of State Security, (Speaker 2) and also happens to be behind a tiny company in Singapore that bought billions of dollars (Speaker 2) worth of Nvidia's best GPUs. (Speaker 2) Since then, Nvidia's stock has been getting eviscerated, shareholders are suing, and (Speaker 2) Congress is threatening a subpoena. (Speaker 2) In today's video, we'll look at how you get banned GPUs into China, how a couple of guys (Speaker 2) reading corporate filings actually broke this story six months ago, and what the future (Speaker 2) looks like for the most important company in AI. (Speaker 2) It is November 12, 2026, and you are watching The Code Report. (Speaker 2) To understand how we got here, we need to go back to late 2022, when Kate Bush was (Speaker 2) the charts and the Biden admin banned Nvidia from selling chips to China. A few months (Speaker 2) later, a Chinese gaming company called Seven Road spun off its Singapore subsidiary."
+}

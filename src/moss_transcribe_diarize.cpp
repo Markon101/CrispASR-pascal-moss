@@ -164,6 +164,7 @@ struct moss_diarize_llm_block {
     ggml_tensor* attn_q_w = nullptr;
     ggml_tensor* attn_k_w = nullptr;
     ggml_tensor* attn_v_w = nullptr;
+    ggml_tensor* attn_qkv_w = nullptr; // optional fused Q+K+V for single matmul
     ggml_tensor* attn_o_w = nullptr;
     ggml_tensor* q_norm_w = nullptr;
     ggml_tensor* k_norm_w = nullptr;
@@ -243,6 +244,20 @@ struct moss_diarize_context {
     // Cached Lk-bucketed decode step graphs (Lk % 256 == 0)
     std::vector<moss_decode_entry> decode_cache;
     bool decode_cache_ok = true;
+
+    // Fused LLM Q+K+V weights buffer
+    ggml_context* fused_ctx = nullptr;
+    ggml_backend_buffer_t fused_buf = nullptr;
+
+    // Cached fixed-shape encoder graph (T_mel == 3000 when !dump_conv)
+    std::vector<uint8_t> enc_cache_meta;
+    ggml_context* enc_cache_ctx = nullptr;
+    ggml_cgraph* enc_cache_graph = nullptr;
+    ggml_gallocr_t enc_cache_galloc = nullptr;
+    ggml_tensor* enc_cache_in = nullptr;
+    ggml_tensor* enc_cache_out = nullptr;
+    int enc_cache_T_mel = 0;
+    bool enc_cache_ok = true;
 
     int n_threads = 4;
     std::string model_path;
@@ -663,7 +678,8 @@ extern "C" float* moss_diarize_compute_mel(struct moss_diarize_context* ctx, con
 // conv1: k=3, s=1, p=1 → same length
 // conv2: k=3, s=2, p=1 → floor((L-1)/2) + 1
 
-static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, int T_mel) {
+static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, ggml_context* ctx0, int T_mel,
+                                                       bool dump_conv) {
     const auto& hp = ctx->model.hparams;
     const auto& enc = ctx->model.enc;
     const int d = (int)hp.enc_d_model;
@@ -674,8 +690,6 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, 
     // T after conv2 stride-2: floor((T_mel - 1)/2) + 1
     const int T_enc = (T_mel - 1) / 2 + 1;
 
-    struct ggml_init_params gparams = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
-    ggml_context* ctx0 = ggml_init(gparams);
     ggml_cgraph* gf = ggml_new_graph_custom(ctx0, 16384, false);
 
     // mel input: (T_mel, n_mels) — ggml ne[0]=T fastest, ne[1]=n_mels
@@ -686,12 +700,6 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, 
 
     // Conv1d bias broadcast helper: reshape (OC,) → (1, OC, 1) for 3D conv output
     auto bias_1d = [&](ggml_tensor* b) { return ggml_reshape_3d(ctx0, b, 1, b->ne[0], 1); };
-
-    // CRISPASR_MOSS_DIARIZE_DUMP_CONV=1 enables per-stage conv snapshots
-    const bool dump_conv = [] {
-        const char* e = std::getenv("CRISPASR_MOSS_DIARIZE_DUMP_CONV");
-        return e && e[0] == '1';
-    }();
 
     if (dump_conv) {
         ggml_tensor* mel_snap = ggml_cont(ctx0, mel_in);
@@ -808,10 +816,77 @@ static float* moss_diarize_run_encoder_chunk(moss_diarize_context* ctx, const fl
     const int d = (int)ctx->model.hparams.enc_d_model;
     const int T_enc = (T_mel - 1) / 2 + 1;
 
-    ggml_cgraph* gf = moss_diarize_build_encoder_graph(ctx, T_mel);
+    static const char* _dc = std::getenv("CRISPASR_MOSS_DIARIZE_DUMP_CONV");
+    const bool dump_conv = (_dc && _dc[0] == '1');
+
+    if (!dump_conv && ctx->backend && !core_cpu_backend::is_cpu(ctx->backend) && ctx->enc_cache_ok &&
+        T_mel == 3000) {
+        if (!ctx->enc_cache_graph || ctx->enc_cache_T_mel != T_mel) {
+            if (ctx->enc_cache_galloc) {
+                ggml_gallocr_free(ctx->enc_cache_galloc);
+                ctx->enc_cache_galloc = nullptr;
+            }
+            if (ctx->enc_cache_ctx) {
+                ggml_free(ctx->enc_cache_ctx);
+                ctx->enc_cache_ctx = nullptr;
+            }
+            ctx->enc_cache_graph = nullptr;
+            ctx->enc_cache_in = nullptr;
+            ctx->enc_cache_out = nullptr;
+            ctx->enc_cache_T_mel = 0;
+
+            const size_t n_nodes = 16384;
+            ctx->enc_cache_meta.resize(ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false));
+            struct ggml_init_params gp = {ctx->enc_cache_meta.size(), ctx->enc_cache_meta.data(), true};
+            ctx->enc_cache_ctx = ggml_init(gp);
+            if (ctx->enc_cache_ctx) {
+                ctx->enc_cache_graph = moss_diarize_build_encoder_graph(ctx, ctx->enc_cache_ctx, T_mel, false);
+                if (ctx->enc_cache_graph &&
+                    core_step_cache::supports_graph(ctx->backend, ctx->enc_cache_graph, "moss_diarize_enc")) {
+                    ctx->enc_cache_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(ctx->backend));
+                    if (ctx->enc_cache_galloc && ggml_gallocr_reserve(ctx->enc_cache_galloc, ctx->enc_cache_graph) &&
+                        ggml_gallocr_alloc_graph(ctx->enc_cache_galloc, ctx->enc_cache_graph)) {
+                        ctx->enc_cache_in = ggml_graph_get_tensor(ctx->enc_cache_graph, "mel_input");
+                        ctx->enc_cache_out = ggml_graph_get_tensor(ctx->enc_cache_graph, "encoder_output");
+                        ctx->enc_cache_T_mel = T_mel;
+                    }
+                }
+            }
+            if (!ctx->enc_cache_in || !ctx->enc_cache_out) {
+                if (ctx->enc_cache_galloc) {
+                    ggml_gallocr_free(ctx->enc_cache_galloc);
+                    ctx->enc_cache_galloc = nullptr;
+                }
+                if (ctx->enc_cache_ctx) {
+                    ggml_free(ctx->enc_cache_ctx);
+                    ctx->enc_cache_ctx = nullptr;
+                }
+                ctx->enc_cache_graph = nullptr;
+                ctx->enc_cache_T_mel = 0;
+                ctx->enc_cache_ok = false;
+            }
+        }
+        if (ctx->enc_cache_ok && ctx->enc_cache_graph && ctx->enc_cache_T_mel == T_mel) {
+            ggml_backend_tensor_set(ctx->enc_cache_in, mel_melstime, 0, (size_t)n_mels * T_mel * sizeof(float));
+            if (ggml_backend_graph_compute(ctx->backend, ctx->enc_cache_graph) == GGML_STATUS_SUCCESS) {
+                float* result = (float*)malloc((size_t)d * T_enc * sizeof(float));
+                ggml_backend_tensor_get(ctx->enc_cache_out, result, 0, (size_t)d * T_enc * sizeof(float));
+                if (out_T_enc)
+                    *out_T_enc = T_enc;
+                return result;
+            }
+            fprintf(stderr, "moss_diarize: cached encoder compute failed, falling back to sched\n");
+            ctx->enc_cache_ok = false;
+        }
+    }
+
+    struct ggml_init_params gparams = {ctx->compute_meta.size(), ctx->compute_meta.data(), true};
+    ggml_context* ctx0 = ggml_init(gparams);
+    ggml_cgraph* gf = moss_diarize_build_encoder_graph(ctx, ctx0, T_mel, dump_conv);
     ggml_backend_sched_reset(ctx->sched);
     if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
         fprintf(stderr, "moss_diarize: encoder alloc failed\n");
+        ggml_free(ctx0);
         return nullptr;
     }
 
@@ -823,6 +898,7 @@ static float* moss_diarize_run_encoder_chunk(moss_diarize_context* ctx, const fl
 
     if (ggml_backend_sched_graph_compute(ctx->sched, gf) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "moss_diarize: encoder compute failed\n");
+        ggml_free(ctx0);
         return nullptr;
     }
     ggml_tensor* eo = ggml_graph_get_tensor(gf, "encoder_output");
@@ -830,27 +906,25 @@ static float* moss_diarize_run_encoder_chunk(moss_diarize_context* ctx, const fl
     ggml_backend_tensor_get(eo, result, 0, (size_t)d * T_enc * sizeof(float));
 
     // CRISPASR_MOSS_DIARIZE_DUMP_CONV=1: dump per-stage conv intermediates to stderr
-    {
-        static const char* _dc = std::getenv("CRISPASR_MOSS_DIARIZE_DUMP_CONV");
-        if (_dc && _dc[0] == '1') {
-            auto dump_tensor = [](const char* name, ggml_cgraph* g) {
-                ggml_tensor* t = ggml_graph_get_tensor(g, name);
-                if (!t)
-                    return;
-                size_t n = ggml_nelements(t);
-                std::vector<float> buf(n);
-                ggml_backend_tensor_get(t, buf.data(), 0, n * sizeof(float));
-                fprintf(stderr, "moss_diarize: %s ne=[%lld,%lld,%lld] first5=[%.4f,%.4f,%.4f,%.4f,%.4f]\n", name,
-                        (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], buf[0], n > 1 ? buf[1] : 0.f,
-                        n > 2 ? buf[2] : 0.f, n > 3 ? buf[3] : 0.f, n > 4 ? buf[4] : 0.f);
-            };
-            dump_tensor("mel_in_graph", gf);
-            dump_tensor("conv1_raw", gf);
-            dump_tensor("conv1_out", gf);
-            dump_tensor("conv_stem_out", gf);
-        }
+    if (dump_conv) {
+        auto dump_tensor = [](const char* name, ggml_cgraph* g) {
+            ggml_tensor* t = ggml_graph_get_tensor(g, name);
+            if (!t)
+                return;
+            size_t n = ggml_nelements(t);
+            std::vector<float> buf(n);
+            ggml_backend_tensor_get(t, buf.data(), 0, n * sizeof(float));
+            fprintf(stderr, "moss_diarize: %s ne=[%lld,%lld,%lld] first5=[%.4f,%.4f,%.4f,%.4f,%.4f]\n", name,
+                    (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], buf[0], n > 1 ? buf[1] : 0.f,
+                    n > 2 ? buf[2] : 0.f, n > 3 ? buf[3] : 0.f, n > 4 ? buf[4] : 0.f);
+        };
+        dump_tensor("mel_in_graph", gf);
+        dump_tensor("conv1_raw", gf);
+        dump_tensor("conv1_out", gf);
+        dump_tensor("conv_stem_out", gf);
     }
 
+    ggml_free(ctx0);
     if (out_T_enc)
         *out_T_enc = T_enc;
     return result;
@@ -870,7 +944,6 @@ extern "C" float* moss_diarize_run_encoder(struct moss_diarize_context* ctx, con
         return nullptr;
     const auto& hp = ctx->model.hparams;
     const int d = (int)hp.enc_d_model;
-    const int n_mels = (int)hp.n_mels;
     const int hop = (int)hp.hop_length;
     const int merge = (int)hp.audio_merge_size;
     const int sample_rate = (int)hp.sample_rate;
@@ -1086,9 +1159,10 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
         ggml_tensor* h = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
         h = ggml_mul(ctx0, h, blk.attn_norm_w);
 
-        ggml_tensor* attn_out = core_attn::kv_self_attn(ctx0, gf, h, blk.attn_q_w, blk.attn_k_w, blk.attn_v_w,
-                                                        blk.attn_o_w, blk.q_norm_w, blk.k_norm_w, positions,
-                                                        causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, attn_p);
+        ggml_tensor* attn_out =
+            core_attn::kv_self_attn(ctx0, gf, h, blk.attn_q_w, blk.attn_k_w, blk.attn_v_w, blk.attn_o_w, blk.q_norm_w,
+                                    blk.k_norm_w, positions, causal_mask, ctx->kv_k, ctx->kv_v, (int)il, n_past, attn_p,
+                                    blk.attn_qkv_w);
         cur = ggml_add(ctx0, residual, attn_out);
 
         residual = cur;
@@ -1472,9 +1546,27 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
         ggml_tensor* h = ggml_rms_norm(e.ctx0, cur, hp.llm_rms_eps);
         h = ggml_mul(e.ctx0, h, blk.attn_norm_w);
 
-        ggml_tensor* Q = ggml_mul_mat(e.ctx0, blk.attn_q_w, h);
-        ggml_tensor* K = ggml_mul_mat(e.ctx0, blk.attn_k_w, h);
-        ggml_tensor* V = ggml_mul_mat(e.ctx0, blk.attn_v_w, h);
+        ggml_tensor* Q;
+        ggml_tensor* K;
+        ggml_tensor* V;
+        if (blk.attn_qkv_w) {
+            ggml_tensor* qkv = ggml_mul_mat(e.ctx0, blk.attn_qkv_w, h);
+            const int q_dim = n_heads * head_dim;
+            const int kv_dim = n_kv_heads * head_dim;
+            const size_t ts = ggml_type_size(qkv->type);
+            Q = ggml_view_2d(e.ctx0, qkv, q_dim, batch_b, qkv->nb[1], 0);
+            K = ggml_view_2d(e.ctx0, qkv, kv_dim, batch_b, qkv->nb[1], (size_t)q_dim * ts);
+            V = ggml_view_2d(e.ctx0, qkv, kv_dim, batch_b, qkv->nb[1], (size_t)(q_dim + kv_dim) * ts);
+            if (batch_b > 1) {
+                Q = ggml_cont(e.ctx0, Q);
+                K = ggml_cont(e.ctx0, K);
+                V = ggml_cont(e.ctx0, V);
+            }
+        } else {
+            Q = ggml_mul_mat(e.ctx0, blk.attn_q_w, h);
+            K = ggml_mul_mat(e.ctx0, blk.attn_k_w, h);
+            V = ggml_mul_mat(e.ctx0, blk.attn_v_w, h);
+        }
 
         Q = ggml_reshape_3d(e.ctx0, Q, head_dim, n_heads, batch_b);
         K = ggml_reshape_3d(e.ctx0, K, head_dim, n_kv_heads, batch_b);
@@ -1526,7 +1618,9 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
             ggml_view_4d(e.ctx0, sr_k, head_dim, lk, n_kv_heads, batch_b, k_dst->nb[1], k_dst->nb[2], k_dst->nb[3], 0);
         ggml_tensor* v_read =
             ggml_view_4d(e.ctx0, sr_v, head_dim, lk, n_kv_heads, batch_b, v_dst->nb[1], v_dst->nb[2], v_dst->nb[3], 0);
-        if (ggml_is_quantized(k_dst->type)) {
+        const char* bname_dec = ggml_backend_name(ctx->backend);
+        const bool is_cuda_dec = (bname_dec && std::strncmp(bname_dec, "CUDA", 4) == 0);
+        if (ggml_is_quantized(k_dst->type) && !is_cuda_dec) {
             k_read = ggml_cast(e.ctx0, k_read, GGML_TYPE_F32);
             v_read = ggml_cast(e.ctx0, v_read, GGML_TYPE_F32);
         }
@@ -1568,8 +1662,8 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
         return nullptr;
     }
     e.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(ctx->backend));
-    if (!e.galloc || !ggml_gallocr_reserve(e.galloc, e.graph)) {
-        fprintf(stderr, "moss_diarize: decode step gallocr reserve failed at Lk=%d B=%d\n", lk, batch_b);
+    if (!e.galloc || !ggml_gallocr_reserve(e.galloc, e.graph) || !ggml_gallocr_alloc_graph(e.galloc, e.graph)) {
+        fprintf(stderr, "moss_diarize: decode step gallocr reserve/alloc failed at Lk=%d B=%d\n", lk, batch_b);
         if (e.galloc)
             ggml_gallocr_free(e.galloc);
         ggml_free(e.ctx0);
@@ -1584,8 +1678,6 @@ static bool moss_run_cached_decode_step(moss_diarize_context* ctx, const int32_t
                                         bool use_argmax, float* out_logits, int32_t* out_argmax) {
     moss_decode_entry* e = moss_get_or_build_decode_step(ctx, n_past, batch_b, use_argmax);
     if (!e)
-        return false;
-    if (!ggml_gallocr_alloc_graph(e->galloc, e->graph))
         return false;
 
     ggml_backend_tensor_set(e->token_ids, token_ids, 0, (size_t)batch_b * sizeof(int32_t));
@@ -2447,6 +2539,61 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char* 
         return nullptr;
     }
 
+    // Load-time Q+K+V fusion into one contiguous weight matrix per LLM layer.
+    // Opt out with CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV=1.
+    const char* no_fuse = std::getenv("CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV");
+    if (!(no_fuse && no_fuse[0] == '1') && ctx->backend && !core_cpu_backend::is_cpu(ctx->backend)) {
+        auto& blocks = ctx->model.llm.blocks;
+        bool can_fuse = !blocks.empty();
+        if (can_fuse) {
+            ggml_type t0 = blocks[0].attn_q_w->type;
+            int64_t hidden = blocks[0].attn_q_w->ne[0];
+            for (const auto& b : blocks) {
+                if (!b.attn_q_w || !b.attn_k_w || !b.attn_v_w || b.attn_q_w->type != t0 ||
+                    b.attn_k_w->type != t0 || b.attn_v_w->type != t0 || b.attn_q_w->ne[0] != hidden ||
+                    b.attn_k_w->ne[0] != hidden || b.attn_v_w->ne[0] != hidden) {
+                    can_fuse = false;
+                    break;
+                }
+            }
+        }
+        if (can_fuse) {
+            int q_out = (int)blocks[0].attn_q_w->ne[1];
+            int k_out = (int)blocks[0].attn_k_w->ne[1];
+            int hidden = (int)blocks[0].attn_q_w->ne[0];
+            int qkv_out = q_out + 2 * k_out;
+            size_t fused_mem = ggml_tensor_overhead() * blocks.size() + 256;
+            ggml_init_params fgp = {fused_mem, nullptr, true};
+            ctx->fused_ctx = ggml_init(fgp);
+            if (ctx->fused_ctx) {
+                for (auto& b : blocks)
+                    b.attn_qkv_w = ggml_new_tensor_2d(ctx->fused_ctx, b.attn_q_w->type, hidden, qkv_out);
+                ctx->fused_buf = ggml_backend_alloc_ctx_tensors_from_buft(
+                    ctx->fused_ctx, ggml_backend_get_default_buffer_type(ctx->backend));
+                if (ctx->fused_buf) {
+                    for (auto& b : blocks) {
+                        size_t qb = ggml_nbytes(b.attn_q_w);
+                        size_t kb = ggml_nbytes(b.attn_k_w);
+                        size_t vb = ggml_nbytes(b.attn_v_w);
+                        std::vector<uint8_t> tmp(qb + kb + vb);
+                        ggml_backend_tensor_get(b.attn_q_w, tmp.data(), 0, qb);
+                        ggml_backend_tensor_get(b.attn_k_w, tmp.data() + qb, 0, kb);
+                        ggml_backend_tensor_get(b.attn_v_w, tmp.data() + qb + kb, 0, vb);
+                        ggml_backend_tensor_set(b.attn_qkv_w, tmp.data(), 0, tmp.size());
+                    }
+                    if (ctx->params.verbosity >= 1)
+                        fprintf(stderr, "moss_diarize: fused QKV for %zu LLM layers (%d+%d+%d→%d, type=%s)\n",
+                                blocks.size(), q_out, k_out, k_out, qkv_out, ggml_type_name(blocks[0].attn_q_w->type));
+                } else {
+                    ggml_free(ctx->fused_ctx);
+                    ctx->fused_ctx = nullptr;
+                    for (auto& b : blocks)
+                        b.attn_qkv_w = nullptr;
+                }
+            }
+        }
+    }
+
     return ctx;
 }
 
@@ -2455,6 +2602,14 @@ extern "C" void moss_diarize_free(struct moss_diarize_context* ctx) {
         return;
     moss_beam_kv_free(ctx);
     moss_decode_cache_clear(ctx);
+    if (ctx->enc_cache_galloc)
+        ggml_gallocr_free(ctx->enc_cache_galloc);
+    if (ctx->enc_cache_ctx)
+        ggml_free(ctx->enc_cache_ctx);
+    if (ctx->fused_buf)
+        ggml_backend_buffer_free(ctx->fused_buf);
+    if (ctx->fused_ctx)
+        ggml_free(ctx->fused_ctx);
     if (ctx->kv_buf)
         ggml_backend_buffer_free(ctx->kv_buf);
     if (ctx->kv_ctx)

@@ -40,7 +40,19 @@ This fork (`Markon101/CrispASR-pascal-moss`, active branch `pascal-moss-opt`) ta
   - `CRISPASR_MOSS_DIARIZE_FAST_DECODE=0` — disable cached `Lk%256` step graph & in-graph `get_rows`/`argmax`
   - `CRISPASR_MOSS_DIARIZE_LEGACY_BEAM=1` — revert to `core_beam_decode::run_with_probs` O(B·T²) replay
   - `CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV=1` — disable load-time fused LLM QKV weights
-  - `GGML_CUDA_DISABLE_GRAPHS=1` / `GGML_CUDA_DISABLE_FUSION=1` / `GGML_CUDA_PASCAL_FUSE_MMVQ=0`
+  - `CRISPASR_MOSS_DIARIZE_NO_FUSE_FFN=1` — disable load-time fused LLM FFN gate+up weights (sub-byte quants such as `Q4_K`)
+  - `CRISPASR_MOSS_DIARIZE_NO_GPU_TOPK=1` — disable in-graph GPU `soft_max` + `top_k` for batched beam search (`B>1`)
+  - `GGML_CUDA_PASCAL_GRAPHS=1` — opt in to Pascal (`sm_61`) CUDA Graphs (default OFF: measured 1.5–4% slower on `sm_61` than direct dispatch even with `graph->uid` reuse, due to lack of Volta+ hardware graph launch and per-bucket `cudaGraphInstantiate` cost)
+  - `GGML_CUDA_PASCAL_FUSE_MMVQ=0|1` — override Pascal fused MMVQ (default auto: enabled for low-register `Q8_0` where it gives +5.7% on `sm_61`, disabled for `Q4_K` where register spilling regresses -8.8%)
+  - `GGML_CUDA_DISABLE_GRAPHS=1` / `GGML_CUDA_DISABLE_FUSION=1`
+
+## Measured Pascal (`sm_61`) Findings & Defaults
+- **Submodule fork:** `ggml` points to `Markon101/ggml-pascal-moss` branch `pascal-moss-opt` (`upstream` = `CrispStrobe/ggml`, push `DISABLED`).
+- **Per-quant FFN strategy on GTX 1080 Ti (`sm_61`):**
+  - `F16`: keep `ffn_gate`/`ffn_up` separate so `ggml-cuda` uses fused `mul_mat_vec_f + swiglu_split` (+6.9% faster, -352 MiB VRAM).
+  - `Q8_0`: keep `ffn_gate`/`ffn_up` separate and enable `ggml-cuda` fused `MMVQ` for `Q8_0` (+5.7% faster, 212.5 tok/s / 18.0× RT on 60s clip, -187 MiB VRAM).
+  - `Q4_K` (sub-byte quants): load-time fused `ffn_gate_up_w` + `ggml_swiglu` avoids MMVQ register spilling (247.2 tok/s / 20.9× RT at `b=1`, 162.6 tok/s / 14.3× RT at `b=4`).
+- **Quantized KV (`CRISPASR_KV_QUANT=q8_0`):** Native CUDA qKV read path reduced the `Q8_0` KV penalty from 2.01× slower (`19.46 s`) down to +4% (`4.56 s` vs `4.44 s` on F16, saving ~260 MiB VRAM); keep `f16` KV as default for speed and use `q8_0` KV when VRAM-constrained.
 
 ---
 

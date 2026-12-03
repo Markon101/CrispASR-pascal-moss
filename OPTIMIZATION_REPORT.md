@@ -228,3 +228,44 @@ git submodule update --init --recursive
 1. **Phase 0 (Zero code edits, immediate):** Switch `yt_moss_queue.sh` to `--chunk-seconds 52 --chunk-overlap 4`, quantize to `q8_pascal` / `q4k_pascal`, rebuild with `-march=native -mavx2 -mfma` + OpenBLAS + `61-real`.
 2. **Phase 1 (`CrispASR-pascal-moss`, backend-only):** Implement `GQA_NATIVE`, `core_step_cache` (`Lk` aligned to 256), `B=4` batched/branched beam KV, in-graph `get_rows` + `argmax`, fused QKV/SwiGLU, and fast `N=400` FFT/cuFFT mel. Gate every step with `samples/jfk.wav`, `samples/multispeaker.wav`, and `clip60.wav` transcript + timing A/Bs (`CRISPASR_MOSS_DIARIZE_BENCH=1`).
 3. **Phase 2 (`ggml` fork + `CrispASR-pascal-moss`):** Enable CUDA Graphs on `sm_61` (`cc >= 610`), native quantized KV `fattn-vec` on Pascal, and `ne11=4` `mmvq`/`mmq` tuning. Verify bit/WER parity against Phase 1 and F16 baseline.
+
+---
+
+## Part 4 — Measured Implementation Results (`CrispASR-pascal-moss`)
+
+All optimizations were implemented on `Markon101/CrispASR-pascal-moss` (`pascal-moss-opt`) and `Markon101/ggml-pascal-moss` (`pascal-moss-opt`) and benchmarked across 47 controlled runs (`experiments/runs/exp00..exp05`, full tables in `experiments/RESULTS.md`) on the GTX 1080 Ti (`sm_61`, 484 GB/s GDDR5X) + Intel i7-6700K (4C/8T AVX2).
+
+### 1. End-to-End Speedup Summary (Baseline `exp00` → Final Stage 3 `exp05_s3`)
+
+| Workload | Quant | Beam | Baseline Backend (s) / RT | Stage 3 Backend (s) / RT | End-to-End Gain | Decode (ms/tok → tok/s) | Est. BW (GB/s) | GPU Util (mean/max) | Parity |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `clip60` (60.0 s) | `f16` | 1 | `8.33 s` (`7.20×`) | **`4.44 s` (`13.50×`)** | **1.88×** | `12.80 → 6.18` (**161.8 tok/s**) | `204.2 (42.2%)` | `88.1% / 100%` | **EXACT** |
+| `clip60` (60.0 s) | `q8_pascal` | 1 | `7.24 s` (`8.30×`) | **`3.34 s` (`18.00×`)** | **2.17×** | `11.18 → 4.71` (**212.5 tok/s**) | `149.8 (31.0%)` | `85.6% / 99%` | **100.0%** |
+| `clip60` (60.0 s) | `q4k_pascal` | 1 | `6.65 s` (`9.00×`) | **`2.87 s` (`20.90×`)** | **2.32×** | `10.32 → 4.05` (**247.2 tok/s**) | `120.5 (24.9%)` | `82.0% / 99%` | `98.56%`* |
+| `clip60` (60.0 s) | `q4k_pascal` | 4 | *(~0.33× RT prod queue)* | **`4.20 s` (`14.30×`)** | **~43×** | `→ 6.15` (**162.6 tok/s ×4**) | `115.9 (23.9%)` | `87.8% / 99%` | `99.03%` |
+| `jfk.wav` (11.0 s) | `f16` | 1 | `1.03 s` (`10.70×`) | **`0.70 s` (`15.60×`)** | **1.47×** | `10.06 → 6.05` (**165.3 tok/s**) | `200.9 (41.5%)` | `64.0% / 99%` | **EXACT** |
+| `jfk.wav` (11.0 s) | `f16` | 4 | `7.68 s` (`1.40×`) | **`1.24 s` (`8.90×`)** | **6.19×** | `105.24 → 13.52` (**74.0 tok/s**) | `96.2 (19.9%)` | `73.2% / 99%` | **EXACT** |
+| `jfk.wav` (11.0 s) | `q8_pascal` | 4 | `4.40 s` (`2.50×`) | **`0.59 s` (`18.60×`)** | **7.46×** | `59.17 → 5.50` (**181.7 tok/s**) | `135.1 (27.9%)` | `58.2% / 99%` | **EXACT** |
+| `jfk.wav` (11.0 s) | `q4k_pascal` | 4 | `4.52 s` (`2.40×`) | **`0.62 s` (`17.70×`)** | **7.29×** | `60.81 → 5.83` (**171.7 tok/s**) | `90.4 (18.7%)` | `59.7% / 99%` | **EXACT** |
+| `multispeaker` (31.5 s) | `f16` | 1 | `3.04 s` (`10.40×`) | **`1.83 s` (`17.20×`)** | **1.66×** | `11.49 → 6.05` (**165.2 tok/s**) | `207.1 (42.8%)` | `78.7% / 100%` | **EXACT** |
+
+*\*`98.56%` on `clip60` `q4k_pascal` `b=1` is identical to the `exp00` baseline `q4k_pascal` transcript (quantization-only difference; 0-token drift from optimizations).*
+
+### 2. Stage-by-Stage Attribution & Key Empirical Discoveries
+
+1. **Stage 1a (`exp01`, backend graph/mel/beam):**
+   - Zero-alloc `N=400` STFT FFT + OpenMP mel projection cut 60s mel time from **289 ms → 33–53 ms** (**6×–8× faster**).
+   - `GQA_NATIVE`, `ggml_swiglu_split`, `kv_max_ctx` aligned to 256, cached `Lk%256` step graphs with in-graph `get_rows`/`argmax`, and persistent-slot batched beam search drove `clip60` `q4k_pascal` `b=1` from **96.9 → 219.8 tok/s** and `jfk` `q8_pascal` `b=4` from **16.9 → 87.3 tok/s**.
+2. **Stage 1b (`exp02`, weight fusion & graph caching):**
+   - Load-time LLM QKV weight fusion (`2048+1024+1024→4096`), cached `T_mel=3000` encoder graph, build-time `ggml_gallocr_alloc_graph`, and native CUDA quantized KV read path lifted `clip60` `q4k_pascal` `b=1` to **242.2 tok/s** (`20.4× RT`) and `clip60` `f16` `b=1` to **165.1 tok/s** (`13.7× RT`).
+3. **Stage 2 & A/B Matrix (`exp03_cg` & `exp04_ab`, Pascal `ggml-cuda` realities):**
+   - **CUDA Graphs on Pascal (`sm_61`):** Verified stream capture & replay with `GGML_CUDA_GRAPH_DEBUG=1` across all 8 cases, but measured **3.5%–6.5% slower** than direct dispatch (`exp03_cg` vs `exp02`). Adding `graph->uid = ggml_graph_next_uid()` in `ggml_gallocr_alloc_graph` cut per-step `node_props` `memcmp` overhead in half, yet Pascal graphs remained **~1.5% slower** (`2.91 s` vs `2.87 s`, `exp05_s3_clip60_q4kp_b1_cg`) because `sm_61` lacks Volta+'s hardware graph execution engine and pays per-bucket `cudaGraphInstantiate` latency. Upstream's `cc < GGML_CUDA_CC_VOLTA` guard is empirically validated; Pascal graphs are therefore kept opt-in via `GGML_CUDA_PASCAL_GRAPHS=1`.
+   - **Fused MMVQ on Pascal (`GGML_CUDA_PASCAL_FUSE_MMVQ`):** Empirically quant-dependent on `sm_61` — **+5.7% faster** on low-register `Q8_0` (`4.90 → 4.64 ms/tok`, **215.7 tok/s**), but **-8.8% slower** on `Q4_K` (`4.11 → 4.51 ms/tok`) due to register spilling. Shipped as auto-enabled for `Q8_0` only on `sm_61` (`GGML_CUDA_PASCAL_FUSE_MMVQ=0|1` override).
+   - **Native Quantized KV (`CRISPASR_KV_QUANT=q8_0`):** Improved from **19.46 s** (2.01× slower baseline) to **4.56 s** on `clip60` F16 (**4.27× faster**, only +4% vs F16 KV, saving **260 MiB VRAM**, `99.76%` parity).
+4. **Stage 3 (`exp05_s3`, GPU Top-K beam & quant-aware FFN fusion):**
+   - **In-graph GPU `soft_max` + `top_k` + `get_rows` for batched beam search (`B>1`):** Replaced the 2.43 MB/step D2H logits copy and 607,744 single-threaded CPU `std::exp()` calls with a 384-byte D2H copy + exact `logZ = logit[best_k] - log(prob[best_k])`. Doubled `beam=4` throughput (`jfk` `q8_pascal` `b=4`: **91.6 → 181.7 tok/s**, `18.6× RT`; `clip60` `q4k_pascal` `b=4`: **162.6 tok/s**, **14.3× RT**, lifting GPU utilization from `43% → 87.8%`).
+   - **Quant-aware FFN fusion + zero-copy views + async H2D:** Sub-byte quants (`Q4_K`) use load-time fused `ffn_gate_up_w` + `ggml_swiglu` (**247.2 tok/s**, `20.9× RT`), `Q8_0` uses Pascal fused MMVQ (**212.5 tok/s**, `18.0× RT`), and `F16` keeps separate `gate`/`up` for `ggml-cuda`'s fused `mul_mat_vec_f + swiglu_split` (**161.8 tok/s**, `13.5× RT`, saving 352 MiB VRAM). Removing `ggml_cont` on strided decoder `Q/K` and CUDA encoder FA `Q/K/V` trimmed another 10–25 ms per chunk.
+
+### 3. Production Recommendations for `yt_moss_queue.sh`
+- **Best overall quality + speed:** `moss-diarize-q8_pascal.gguf` (`--chunk-seconds 52 --chunk-overlap 4`, `--beam-size 1` → **18.0× RT**, 100.0% parity; or `--beam-size 4` → **~14×–18× RT**, exact parity).
+- **Maximum throughput:** `moss-diarize-q4k_pascal.gguf` (`--chunk-seconds 52 --chunk-overlap 4`, `--beam-size 1` → **20.9× RT**; `--beam-size 4` → **14.3× RT**, reducing a 68.5 min video from **3h 25m → ~4.8 min**).

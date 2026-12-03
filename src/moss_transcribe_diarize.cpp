@@ -171,6 +171,7 @@ struct moss_diarize_llm_block {
     ggml_tensor* ffn_norm_w = nullptr;
     ggml_tensor* ffn_gate_w = nullptr;
     ggml_tensor* ffn_up_w = nullptr;
+    ggml_tensor* ffn_gate_up_w = nullptr; // optional fused gate+up for single matmul + ggml_swiglu
     ggml_tensor* ffn_down_w = nullptr;
 };
 
@@ -202,6 +203,7 @@ struct moss_decode_entry {
     int lk = 0;
     int batch_b = 0;
     bool use_argmax = false;
+    int topk_k = 0;
     std::vector<uint8_t> meta;
     ggml_context* ctx0 = nullptr;
     ggml_cgraph* graph = nullptr;
@@ -212,6 +214,9 @@ struct moss_decode_entry {
     ggml_tensor* causal_mask = nullptr;
     ggml_tensor* logits_out = nullptr;
     ggml_tensor* argmax_out = nullptr;
+    ggml_tensor* topk_ids = nullptr;
+    ggml_tensor* topk_vals = nullptr;
+    ggml_tensor* topk_probs = nullptr;
 };
 
 struct moss_diarize_context {
@@ -244,8 +249,13 @@ struct moss_diarize_context {
     // Cached Lk-bucketed decode step graphs (Lk % 256 == 0)
     std::vector<moss_decode_entry> decode_cache;
     bool decode_cache_ok = true;
+    bool decode_topk_ok = true;
+    std::vector<int32_t> decode_tok_buf;
+    std::vector<int32_t> decode_pos_buf;
+    int32_t decode_row_buf = 0;
+    std::vector<ggml_fp16_t> decode_mask_buf;
 
-    // Fused LLM Q+K+V weights buffer
+    // Fused LLM Q+K+V and FFN gate+up weights buffer
     ggml_context* fused_ctx = nullptr;
     ggml_backend_buffer_t fused_buf = nullptr;
 
@@ -766,12 +776,16 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, 
         ggml_tensor* K = ggml_mul_mat(ctx0, blk.attn_k_w, h); // no bias
         ggml_tensor* V = ggml_add(ctx0, ggml_mul_mat(ctx0, blk.attn_v_w, h), blk.attn_v_b);
 
-        Q = ggml_reshape_3d(ctx0, Q, head_dim, n_heads, T_enc);
-        K = ggml_reshape_3d(ctx0, K, head_dim, n_heads, T_enc);
-        V = ggml_reshape_3d(ctx0, V, head_dim, n_heads, T_enc);
-        Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3)); // (hd, T, n_h)
-        K = ggml_cont(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3));
-        V = ggml_cont(ctx0, ggml_permute(ctx0, V, 0, 2, 1, 3));
+        Q = ggml_permute(ctx0, ggml_reshape_3d(ctx0, Q, head_dim, n_heads, T_enc), 0, 2, 1, 3); // (hd, T, n_h)
+        K = ggml_permute(ctx0, ggml_reshape_3d(ctx0, K, head_dim, n_heads, T_enc), 0, 2, 1, 3);
+        V = ggml_permute(ctx0, ggml_reshape_3d(ctx0, V, head_dim, n_heads, T_enc), 0, 2, 1, 3);
+        const char* enc_bname = ctx->backend ? ggml_backend_name(ctx->backend) : nullptr;
+        const bool enc_is_cuda = (enc_bname && std::strncmp(enc_bname, "CUDA", 4) == 0);
+        if (!ctx->enc_use_flash || !enc_is_cuda) {
+            Q = ggml_cont(ctx0, Q);
+            K = ggml_cont(ctx0, K);
+            V = ggml_cont(ctx0, V);
+        }
 
         ggml_tensor* attn;
         if (ctx->enc_use_flash) {
@@ -1168,9 +1182,15 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
         residual = cur;
         h = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
         h = ggml_mul(ctx0, h, blk.ffn_norm_w);
-        ggml_tensor* gate = ggml_mul_mat(ctx0, blk.ffn_gate_w, h);
-        ggml_tensor* up = ggml_mul_mat(ctx0, blk.ffn_up_w, h);
-        ggml_tensor* mlp = ggml_mul_mat(ctx0, blk.ffn_down_w, ggml_swiglu_split(ctx0, gate, up));
+        ggml_tensor* ffn_act;
+        if (blk.ffn_gate_up_w) {
+            ffn_act = ggml_swiglu(ctx0, ggml_mul_mat(ctx0, blk.ffn_gate_up_w, h));
+        } else {
+            ggml_tensor* gate = ggml_mul_mat(ctx0, blk.ffn_gate_w, h);
+            ggml_tensor* up = ggml_mul_mat(ctx0, blk.ffn_up_w, h);
+            ffn_act = ggml_swiglu_split(ctx0, gate, up);
+        }
+        ggml_tensor* mlp = ggml_mul_mat(ctx0, blk.ffn_down_w, ffn_act);
         cur = ggml_add(ctx0, residual, mlp);
     }
 
@@ -1470,7 +1490,7 @@ static bool moss_fast_decode_enabled(const moss_diarize_context* ctx) {
 }
 
 static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ctx, int n_past, int batch_b,
-                                                        bool use_argmax) {
+                                                        bool use_argmax, int topk_k = 0) {
     if (!moss_fast_decode_enabled(ctx))
         return nullptr;
     if (batch_b > 1 && (ctx->beam_kv_b < batch_b || (int)ctx->beam_k.size() != (int)ctx->model.hparams.llm_layers))
@@ -1481,7 +1501,7 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
         return nullptr;
 
     for (auto& e : ctx->decode_cache) {
-        if (e.lk == lk && e.batch_b == batch_b && e.use_argmax == use_argmax)
+        if (e.lk == lk && e.batch_b == batch_b && e.use_argmax == use_argmax && e.topk_k == topk_k)
             return &e;
     }
 
@@ -1506,6 +1526,7 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
     e.lk = lk;
     e.batch_b = batch_b;
     e.use_argmax = use_argmax;
+    e.topk_k = topk_k;
     const size_t n_nodes = 16384;
     e.meta.resize(ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false));
     struct ggml_init_params ip = {e.meta.size(), e.meta.data(), true};
@@ -1554,23 +1575,30 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
             const int q_dim = n_heads * head_dim;
             const int kv_dim = n_kv_heads * head_dim;
             const size_t ts = ggml_type_size(qkv->type);
-            Q = ggml_view_2d(e.ctx0, qkv, q_dim, batch_b, qkv->nb[1], 0);
-            K = ggml_view_2d(e.ctx0, qkv, kv_dim, batch_b, qkv->nb[1], (size_t)q_dim * ts);
-            V = ggml_view_2d(e.ctx0, qkv, kv_dim, batch_b, qkv->nb[1], (size_t)(q_dim + kv_dim) * ts);
-            if (batch_b > 1) {
-                Q = ggml_cont(e.ctx0, Q);
-                K = ggml_cont(e.ctx0, K);
-                V = ggml_cont(e.ctx0, V);
+            if (batch_b == 1) {
+                Q = ggml_view_3d(e.ctx0, qkv, head_dim, n_heads, 1, (size_t)head_dim * ts, qkv->nb[1], 0);
+                K = ggml_view_3d(e.ctx0, qkv, head_dim, n_kv_heads, 1, (size_t)head_dim * ts, qkv->nb[1],
+                                 (size_t)q_dim * ts);
+                V = ggml_view_3d(e.ctx0, qkv, head_dim, n_kv_heads, 1, (size_t)head_dim * ts, qkv->nb[1],
+                                 (size_t)(q_dim + kv_dim) * ts);
+            } else {
+                // Q and K feed strided directly into rms_norm (outputs contiguous), avoiding 2*L copies.
+                Q = ggml_view_3d(e.ctx0, qkv, head_dim, n_heads, batch_b, (size_t)head_dim * ts, qkv->nb[1], 0);
+                K = ggml_view_3d(e.ctx0, qkv, head_dim, n_kv_heads, batch_b, (size_t)head_dim * ts, qkv->nb[1],
+                                 (size_t)q_dim * ts);
+                if (!blk.q_norm_w)
+                    Q = ggml_cont(e.ctx0, Q);
+                if (!blk.k_norm_w)
+                    K = ggml_cont(e.ctx0, K);
+                V = ggml_cont(e.ctx0,
+                              ggml_view_2d(e.ctx0, qkv, kv_dim, batch_b, qkv->nb[1], (size_t)(q_dim + kv_dim) * ts));
+                V = ggml_reshape_3d(e.ctx0, V, head_dim, n_kv_heads, batch_b);
             }
         } else {
-            Q = ggml_mul_mat(e.ctx0, blk.attn_q_w, h);
-            K = ggml_mul_mat(e.ctx0, blk.attn_k_w, h);
-            V = ggml_mul_mat(e.ctx0, blk.attn_v_w, h);
+            Q = ggml_reshape_3d(e.ctx0, ggml_mul_mat(e.ctx0, blk.attn_q_w, h), head_dim, n_heads, batch_b);
+            K = ggml_reshape_3d(e.ctx0, ggml_mul_mat(e.ctx0, blk.attn_k_w, h), head_dim, n_kv_heads, batch_b);
+            V = ggml_reshape_3d(e.ctx0, ggml_mul_mat(e.ctx0, blk.attn_v_w, h), head_dim, n_kv_heads, batch_b);
         }
-
-        Q = ggml_reshape_3d(e.ctx0, Q, head_dim, n_heads, batch_b);
-        K = ggml_reshape_3d(e.ctx0, K, head_dim, n_kv_heads, batch_b);
-        V = ggml_reshape_3d(e.ctx0, V, head_dim, n_kv_heads, batch_b);
 
         if (blk.q_norm_w) {
             Q = ggml_rms_norm(e.ctx0, Q, hp.llm_rms_eps);
@@ -1634,9 +1662,15 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
         residual = cur;
         h = ggml_rms_norm(e.ctx0, cur, hp.llm_rms_eps);
         h = ggml_mul(e.ctx0, h, blk.ffn_norm_w);
-        ggml_tensor* gate = ggml_mul_mat(e.ctx0, blk.ffn_gate_w, h);
-        ggml_tensor* up = ggml_mul_mat(e.ctx0, blk.ffn_up_w, h);
-        ggml_tensor* mlp = ggml_mul_mat(e.ctx0, blk.ffn_down_w, ggml_swiglu_split(e.ctx0, gate, up));
+        ggml_tensor* ffn_act;
+        if (blk.ffn_gate_up_w) {
+            ffn_act = ggml_swiglu(e.ctx0, ggml_mul_mat(e.ctx0, blk.ffn_gate_up_w, h));
+        } else {
+            ggml_tensor* gate = ggml_mul_mat(e.ctx0, blk.ffn_gate_w, h);
+            ggml_tensor* up = ggml_mul_mat(e.ctx0, blk.ffn_up_w, h);
+            ffn_act = ggml_swiglu_split(e.ctx0, gate, up);
+        }
+        ggml_tensor* mlp = ggml_mul_mat(e.ctx0, blk.ffn_down_w, ffn_act);
         cur = ggml_add(e.ctx0, residual, mlp);
     }
 
@@ -1649,6 +1683,23 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
         ggml_set_name(e.argmax_out, "decode_argmax");
         ggml_set_output(e.argmax_out);
         ggml_build_forward_expand(gf, e.argmax_out);
+    } else if (topk_k > 0) {
+        const int64_t vocab_sz = (int64_t)hp.llm_vocab_size;
+        ggml_tensor* probs = ggml_soft_max(e.ctx0, e.logits_out);
+        e.topk_ids = ggml_top_k(e.ctx0, e.logits_out, topk_k); // (K, B) I32
+        ggml_tensor* logits_3d = ggml_reshape_3d(e.ctx0, e.logits_out, 1, vocab_sz, batch_b);
+        ggml_tensor* probs_3d = ggml_reshape_3d(e.ctx0, probs, 1, vocab_sz, batch_b);
+        e.topk_vals = ggml_get_rows(e.ctx0, logits_3d, e.topk_ids);  // (1, K, B) F32
+        e.topk_probs = ggml_get_rows(e.ctx0, probs_3d, e.topk_ids);  // (1, K, B) F32
+        ggml_set_name(e.topk_ids, "decode_topk_ids");
+        ggml_set_name(e.topk_vals, "decode_topk_vals");
+        ggml_set_name(e.topk_probs, "decode_topk_probs");
+        ggml_set_output(e.topk_ids);
+        ggml_set_output(e.topk_vals);
+        ggml_set_output(e.topk_probs);
+        ggml_build_forward_expand(gf, e.topk_ids);
+        ggml_build_forward_expand(gf, e.topk_vals);
+        ggml_build_forward_expand(gf, e.topk_probs);
     } else {
         ggml_set_name(e.logits_out, "decode_logits");
         ggml_set_output(e.logits_out);
@@ -1658,42 +1709,54 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
 
     if (!core_step_cache::supports_graph(ctx->backend, e.graph, "moss_diarize")) {
         ggml_free(e.ctx0);
-        ctx->decode_cache_ok = false;
+        if (topk_k > 0)
+            ctx->decode_topk_ok = false;
+        else
+            ctx->decode_cache_ok = false;
         return nullptr;
     }
     e.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(ctx->backend));
     if (!e.galloc || !ggml_gallocr_reserve(e.galloc, e.graph) || !ggml_gallocr_alloc_graph(e.galloc, e.graph)) {
-        fprintf(stderr, "moss_diarize: decode step gallocr reserve/alloc failed at Lk=%d B=%d\n", lk, batch_b);
+        fprintf(stderr, "moss_diarize: decode step gallocr reserve/alloc failed at Lk=%d B=%d topk=%d\n", lk, batch_b,
+                topk_k);
         if (e.galloc)
             ggml_gallocr_free(e.galloc);
         ggml_free(e.ctx0);
-        ctx->decode_cache_ok = false;
+        if (topk_k > 0)
+            ctx->decode_topk_ok = false;
+        else
+            ctx->decode_cache_ok = false;
         return nullptr;
     }
     ctx->decode_cache.push_back(std::move(e));
     return &ctx->decode_cache.back();
 }
 
+static void moss_upload_decode_inputs_async(moss_diarize_context* ctx, moss_decode_entry* e, const int32_t* token_ids,
+                                            int batch_b, int n_past) {
+    ctx->decode_tok_buf.assign(token_ids, token_ids + batch_b);
+    ctx->decode_pos_buf.assign((size_t)batch_b, n_past);
+    ctx->decode_row_buf = n_past;
+    core_step_cache::fill_decode_mask(ctx->decode_mask_buf, n_past, e->lk);
+
+    ggml_backend_tensor_set_async(ctx->backend, e->token_ids, ctx->decode_tok_buf.data(), 0,
+                                  (size_t)batch_b * sizeof(int32_t));
+    ggml_backend_tensor_set_async(ctx->backend, e->positions, ctx->decode_pos_buf.data(), 0,
+                                  (size_t)batch_b * sizeof(int32_t));
+    if (batch_b > 1) {
+        ggml_backend_tensor_set_async(ctx->backend, e->kv_row, &ctx->decode_row_buf, 0, sizeof(int32_t));
+    }
+    ggml_backend_tensor_set_async(ctx->backend, e->causal_mask, ctx->decode_mask_buf.data(), 0,
+                                  ctx->decode_mask_buf.size() * sizeof(ggml_fp16_t));
+}
+
 static bool moss_run_cached_decode_step(moss_diarize_context* ctx, const int32_t* token_ids, int batch_b, int n_past,
                                         bool use_argmax, float* out_logits, int32_t* out_argmax) {
-    moss_decode_entry* e = moss_get_or_build_decode_step(ctx, n_past, batch_b, use_argmax);
+    moss_decode_entry* e = moss_get_or_build_decode_step(ctx, n_past, batch_b, use_argmax, 0);
     if (!e)
         return false;
 
-    ggml_backend_tensor_set(e->token_ids, token_ids, 0, (size_t)batch_b * sizeof(int32_t));
-    if (batch_b == 1) {
-        int32_t pos = n_past;
-        ggml_backend_tensor_set(e->positions, &pos, 0, sizeof(int32_t));
-    } else {
-        std::vector<int32_t> pos((size_t)batch_b, n_past);
-        ggml_backend_tensor_set(e->positions, pos.data(), 0, (size_t)batch_b * sizeof(int32_t));
-        int32_t row = n_past;
-        ggml_backend_tensor_set(e->kv_row, &row, 0, sizeof(int32_t));
-    }
-
-    std::vector<ggml_fp16_t> mask;
-    core_step_cache::fill_decode_mask(mask, n_past, e->lk);
-    ggml_backend_tensor_set(e->causal_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+    moss_upload_decode_inputs_async(ctx, e, token_ids, batch_b, n_past);
 
     if (ggml_backend_graph_compute(ctx->backend, e->graph) != GGML_STATUS_SUCCESS)
         return false;
@@ -1703,7 +1766,32 @@ static bool moss_run_cached_decode_step(moss_diarize_context* ctx, const int32_t
     } else if (out_logits) {
         const size_t vocab = (size_t)ctx->model.hparams.llm_vocab_size;
         ggml_backend_tensor_get(e->logits_out, out_logits, 0, vocab * (size_t)batch_b * sizeof(float));
+    } else {
+        ggml_backend_synchronize(ctx->backend);
     }
+    ctx->kv_n_used = n_past + 1;
+    return true;
+}
+
+static bool moss_run_cached_decode_step_topk(moss_diarize_context* ctx, const int32_t* token_ids, int batch_b,
+                                             int n_past, int topk_k, int32_t* out_ids, float* out_vals,
+                                             float* out_probs) {
+    if (!ctx->decode_topk_ok || topk_k <= 0)
+        return false;
+    moss_decode_entry* e = moss_get_or_build_decode_step(ctx, n_past, batch_b, false, topk_k);
+    if (!e || !e->topk_ids || !e->topk_vals || !e->topk_probs)
+        return false;
+
+    moss_upload_decode_inputs_async(ctx, e, token_ids, batch_b, n_past);
+
+    if (ggml_backend_graph_compute(ctx->backend, e->graph) != GGML_STATUS_SUCCESS)
+        return false;
+
+    const size_t n = (size_t)topk_k * (size_t)batch_b;
+    ggml_backend_tensor_get_async(ctx->backend, e->topk_ids, out_ids, 0, n * sizeof(int32_t));
+    ggml_backend_tensor_get_async(ctx->backend, e->topk_vals, out_vals, 0, n * sizeof(float));
+    ggml_backend_tensor_get_async(ctx->backend, e->topk_probs, out_probs, 0, n * sizeof(float));
+    ggml_backend_synchronize(ctx->backend);
     ctx->kv_n_used = n_past + 1;
     return true;
 }
@@ -1861,30 +1949,56 @@ static bool moss_diarize_beam_batched(moss_diarize_context* ctx, const float* pr
     bool heur_unsat = true;
 
     std::vector<float> lsm;
-    std::vector<float> step_logits((size_t)B * (size_t)V);
+    std::vector<float> step_logits;
+    const char* no_gpu_topk = std::getenv("CRISPASR_MOSS_DIARIZE_NO_GPU_TOPK");
+    bool use_gpu_topk = !(no_gpu_topk && no_gpu_topk[0] == '1') && ctx->decode_topk_ok;
+    std::vector<int32_t> step_topk_ids((size_t)B * (size_t)K);
+    std::vector<float> step_topk_vals((size_t)B * (size_t)K);
+    std::vector<float> step_topk_probs((size_t)B * (size_t)K);
+    std::vector<std::vector<std::pair<int32_t, float>>> gpu_beam_top;
+    bool step_has_gpu_topk = false;
 
     for (int cur = 0; cur < max_new; cur++) {
         std::vector<Cand> top;
         top.reserve((size_t)K + 1);
-        for (size_t b = 0; b < running.size(); b++) {
-            if (logits[b].empty())
-                continue;
-            const std::vector<float>& lg = logits[b];
-            const double logZ = core_beam_decode::detail::compute_logZ(lg.data(), V);
-            lsm.resize((size_t)V);
-            for (int v = 0; v < V; v++)
-                lsm[(size_t)v] = (float)((double)lg[(size_t)v] - logZ);
-            const float base = running[b].score;
-            for (int v = 0; v < V; v++) {
-                const float sc = lsm[(size_t)v] + base;
-                if ((int)top.size() == K && !(sc > top.back().s))
+        if (step_has_gpu_topk) {
+            for (size_t b = 0; b < running.size(); b++) {
+                if (b >= gpu_beam_top.size() || gpu_beam_top[b].empty())
                     continue;
-                Cand c{sc, (int)b, v};
-                auto it =
-                    std::upper_bound(top.begin(), top.end(), c, [](const Cand& a, const Cand& x) { return a.s > x.s; });
-                top.insert(it, c);
-                if ((int)top.size() > K)
-                    top.pop_back();
+                const float base = running[b].score;
+                for (const auto& pr : gpu_beam_top[b]) {
+                    const float sc = pr.second + base;
+                    if ((int)top.size() == K && !(sc > top.back().s))
+                        continue;
+                    Cand c{sc, (int)b, pr.first};
+                    auto it = std::upper_bound(top.begin(), top.end(), c,
+                                               [](const Cand& a, const Cand& x) { return a.s > x.s; });
+                    top.insert(it, c);
+                    if ((int)top.size() > K)
+                        top.pop_back();
+                }
+            }
+        } else {
+            for (size_t b = 0; b < running.size(); b++) {
+                if (logits[b].empty())
+                    continue;
+                const std::vector<float>& lg = logits[b];
+                const double logZ = core_beam_decode::detail::compute_logZ(lg.data(), V);
+                lsm.resize((size_t)V);
+                for (int v = 0; v < V; v++)
+                    lsm[(size_t)v] = (float)((double)lg[(size_t)v] - logZ);
+                const float base = running[b].score;
+                for (int v = 0; v < V; v++) {
+                    const float sc = lsm[(size_t)v] + base;
+                    if ((int)top.size() == K && !(sc > top.back().s))
+                        continue;
+                    Cand c{sc, (int)b, v};
+                    auto it = std::upper_bound(top.begin(), top.end(), c,
+                                               [](const Cand& a, const Cand& x) { return a.s > x.s; });
+                    top.insert(it, c);
+                    if ((int)top.size() > K)
+                        top.pop_back();
+                }
             }
         }
         const int nk = (int)top.size();
@@ -2020,18 +2134,62 @@ static bool moss_diarize_beam_batched(moss_diarize_context* ctx, const float* pr
             }
         }
         logits.assign(running.size(), {});
+        gpu_beam_top.assign(running.size(), {});
+        step_has_gpu_topk = false;
         if (!any_active)
             continue;
 
         const int n_past = n_prompt + cur;
-        if (!moss_run_cached_decode_step(ctx, slot_toks.data(), B, n_past, /*use_argmax=*/false, step_logits.data(),
-                                         nullptr))
-            return false;
-        for (int s = 0; s < B; s++) {
-            int b = slot_to_beam[(size_t)s];
-            if (b >= 0 && running[(size_t)b].score > 0.5f * NEG) {
-                const float* row = step_logits.data() + (size_t)s * (size_t)V;
-                logits[(size_t)b].assign(row, row + V);
+        bool topk_ran = false;
+        if (use_gpu_topk && moss_run_cached_decode_step_topk(ctx, slot_toks.data(), B, n_past, K, step_topk_ids.data(),
+                                                             step_topk_vals.data(), step_topk_probs.data())) {
+            bool valid = true;
+            for (int s = 0; s < B; s++) {
+                int b = slot_to_beam[(size_t)s];
+                if (b < 0 || !(running[(size_t)b].score > 0.5f * NEG))
+                    continue;
+                const int32_t* ids = step_topk_ids.data() + (size_t)s * (size_t)K;
+                const float* vals = step_topk_vals.data() + (size_t)s * (size_t)K;
+                const float* probs = step_topk_probs.data() + (size_t)s * (size_t)K;
+                int best_k = 0;
+                for (int k = 1; k < K; k++) {
+                    if (vals[k] > vals[best_k])
+                        best_k = k;
+                }
+                if (!(probs[best_k] > 0.0f) || !std::isfinite(probs[best_k]) || !std::isfinite(vals[best_k])) {
+                    valid = false;
+                    break;
+                }
+                const double logZ = (double)vals[best_k] - std::log((double)probs[best_k]);
+                auto& out_b = gpu_beam_top[(size_t)b];
+                out_b.resize((size_t)K);
+                for (int k = 0; k < K; k++) {
+                    out_b[(size_t)k] = {ids[k], (float)((double)vals[k] - logZ)};
+                }
+                std::sort(out_b.begin(), out_b.end(), [](const std::pair<int32_t, float>& a,
+                                                         const std::pair<int32_t, float>& x) {
+                    if (a.second != x.second)
+                        return a.second > x.second;
+                    return a.first < x.first;
+                });
+            }
+            if (valid) {
+                step_has_gpu_topk = true;
+                topk_ran = true;
+            }
+        }
+        if (!topk_ran) {
+            use_gpu_topk = false;
+            step_logits.resize((size_t)B * (size_t)V);
+            if (!moss_run_cached_decode_step(ctx, slot_toks.data(), B, n_past, /*use_argmax=*/false, step_logits.data(),
+                                             nullptr))
+                return false;
+            for (int s = 0; s < B; s++) {
+                int b = slot_to_beam[(size_t)s];
+                if (b >= 0 && running[(size_t)b].score > 0.5f * NEG) {
+                    const float* row = step_logits.data() + (size_t)s * (size_t)V;
+                    logits[(size_t)b].assign(row, row + V);
+                }
             }
         }
     }
@@ -2539,56 +2697,105 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char* 
         return nullptr;
     }
 
-    // Load-time Q+K+V fusion into one contiguous weight matrix per LLM layer.
-    // Opt out with CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV=1.
-    const char* no_fuse = std::getenv("CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV");
-    if (!(no_fuse && no_fuse[0] == '1') && ctx->backend && !core_cpu_backend::is_cpu(ctx->backend)) {
+    // Load-time Q+K+V and FFN gate+up weight fusion into contiguous matrices per LLM layer.
+    // Opt out with CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV=1 / CRISPASR_MOSS_DIARIZE_NO_FUSE_FFN=1.
+    const char* no_fuse_qkv = std::getenv("CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV");
+    const char* no_fuse_ffn = std::getenv("CRISPASR_MOSS_DIARIZE_NO_FUSE_FFN");
+    if (ctx->backend && !core_cpu_backend::is_cpu(ctx->backend)) {
         auto& blocks = ctx->model.llm.blocks;
-        bool can_fuse = !blocks.empty();
-        if (can_fuse) {
+        bool can_fuse_qkv = !(no_fuse_qkv && no_fuse_qkv[0] == '1') && !blocks.empty();
+        if (can_fuse_qkv) {
             ggml_type t0 = blocks[0].attn_q_w->type;
             int64_t hidden = blocks[0].attn_q_w->ne[0];
             for (const auto& b : blocks) {
                 if (!b.attn_q_w || !b.attn_k_w || !b.attn_v_w || b.attn_q_w->type != t0 ||
                     b.attn_k_w->type != t0 || b.attn_v_w->type != t0 || b.attn_q_w->ne[0] != hidden ||
                     b.attn_k_w->ne[0] != hidden || b.attn_v_w->ne[0] != hidden) {
-                    can_fuse = false;
+                    can_fuse_qkv = false;
                     break;
                 }
             }
         }
-        if (can_fuse) {
-            int q_out = (int)blocks[0].attn_q_w->ne[1];
-            int k_out = (int)blocks[0].attn_k_w->ne[1];
-            int hidden = (int)blocks[0].attn_q_w->ne[0];
-            int qkv_out = q_out + 2 * k_out;
-            size_t fused_mem = ggml_tensor_overhead() * blocks.size() + 256;
+        // Fuse FFN gate+up weights for sub-byte quantized types (e.g. Q4_K).
+        // F16 uses ggml-cuda's fused mul_mat_vec_f+swiglu_split, and Q8_0 uses Pascal fused MMVQ.
+        bool can_fuse_ffn = !(no_fuse_ffn && no_fuse_ffn[0] == '1') && !blocks.empty() &&
+                            blocks[0].ffn_gate_w && ggml_is_quantized(blocks[0].ffn_gate_w->type) &&
+                            blocks[0].ffn_gate_w->type != GGML_TYPE_Q8_0;
+        if (can_fuse_ffn) {
+            ggml_type t0 = blocks[0].ffn_gate_w ? blocks[0].ffn_gate_w->type : GGML_TYPE_COUNT;
+            int64_t hidden = blocks[0].ffn_gate_w ? blocks[0].ffn_gate_w->ne[0] : 0;
+            int64_t ff_dim = blocks[0].ffn_gate_w ? blocks[0].ffn_gate_w->ne[1] : 0;
+            for (const auto& b : blocks) {
+                if (!b.ffn_gate_w || !b.ffn_up_w || b.ffn_gate_w->type != t0 || b.ffn_up_w->type != t0 ||
+                    b.ffn_gate_w->ne[0] != hidden || b.ffn_up_w->ne[0] != hidden ||
+                    b.ffn_gate_w->ne[1] != ff_dim || b.ffn_up_w->ne[1] != ff_dim) {
+                    can_fuse_ffn = false;
+                    break;
+                }
+            }
+        }
+        const size_t n_fused = (can_fuse_qkv ? blocks.size() : 0) + (can_fuse_ffn ? blocks.size() : 0);
+        if (n_fused > 0) {
+            size_t fused_mem = ggml_tensor_overhead() * n_fused + 512;
             ggml_init_params fgp = {fused_mem, nullptr, true};
             ctx->fused_ctx = ggml_init(fgp);
             if (ctx->fused_ctx) {
-                for (auto& b : blocks)
-                    b.attn_qkv_w = ggml_new_tensor_2d(ctx->fused_ctx, b.attn_q_w->type, hidden, qkv_out);
+                int q_out = 0, k_out = 0, qkv_out = 0, ff_out = 0;
+                if (can_fuse_qkv) {
+                    q_out = (int)blocks[0].attn_q_w->ne[1];
+                    k_out = (int)blocks[0].attn_k_w->ne[1];
+                    int hidden = (int)blocks[0].attn_q_w->ne[0];
+                    qkv_out = q_out + 2 * k_out;
+                    for (auto& b : blocks)
+                        b.attn_qkv_w = ggml_new_tensor_2d(ctx->fused_ctx, b.attn_q_w->type, hidden, qkv_out);
+                }
+                if (can_fuse_ffn) {
+                    ff_out = (int)blocks[0].ffn_gate_w->ne[1];
+                    int hidden = (int)blocks[0].ffn_gate_w->ne[0];
+                    for (auto& b : blocks)
+                        b.ffn_gate_up_w = ggml_new_tensor_2d(ctx->fused_ctx, b.ffn_gate_w->type, hidden, 2 * ff_out);
+                }
                 ctx->fused_buf = ggml_backend_alloc_ctx_tensors_from_buft(
                     ctx->fused_ctx, ggml_backend_get_default_buffer_type(ctx->backend));
                 if (ctx->fused_buf) {
-                    for (auto& b : blocks) {
-                        size_t qb = ggml_nbytes(b.attn_q_w);
-                        size_t kb = ggml_nbytes(b.attn_k_w);
-                        size_t vb = ggml_nbytes(b.attn_v_w);
-                        std::vector<uint8_t> tmp(qb + kb + vb);
-                        ggml_backend_tensor_get(b.attn_q_w, tmp.data(), 0, qb);
-                        ggml_backend_tensor_get(b.attn_k_w, tmp.data() + qb, 0, kb);
-                        ggml_backend_tensor_get(b.attn_v_w, tmp.data() + qb + kb, 0, vb);
-                        ggml_backend_tensor_set(b.attn_qkv_w, tmp.data(), 0, tmp.size());
+                    std::vector<uint8_t> tmp;
+                    if (can_fuse_qkv) {
+                        for (auto& b : blocks) {
+                            size_t qb = ggml_nbytes(b.attn_q_w);
+                            size_t kb = ggml_nbytes(b.attn_k_w);
+                            size_t vb = ggml_nbytes(b.attn_v_w);
+                            tmp.resize(qb + kb + vb);
+                            ggml_backend_tensor_get(b.attn_q_w, tmp.data(), 0, qb);
+                            ggml_backend_tensor_get(b.attn_k_w, tmp.data() + qb, 0, kb);
+                            ggml_backend_tensor_get(b.attn_v_w, tmp.data() + qb + kb, 0, vb);
+                            ggml_backend_tensor_set(b.attn_qkv_w, tmp.data(), 0, tmp.size());
+                        }
+                        if (ctx->params.verbosity >= 1)
+                            fprintf(stderr, "moss_diarize: fused QKV for %zu LLM layers (%d+%d+%d→%d, type=%s)\n",
+                                    blocks.size(), q_out, k_out, k_out, qkv_out,
+                                    ggml_type_name(blocks[0].attn_q_w->type));
                     }
-                    if (ctx->params.verbosity >= 1)
-                        fprintf(stderr, "moss_diarize: fused QKV for %zu LLM layers (%d+%d+%d→%d, type=%s)\n",
-                                blocks.size(), q_out, k_out, k_out, qkv_out, ggml_type_name(blocks[0].attn_q_w->type));
+                    if (can_fuse_ffn) {
+                        for (auto& b : blocks) {
+                            size_t gb = ggml_nbytes(b.ffn_gate_w);
+                            size_t ub = ggml_nbytes(b.ffn_up_w);
+                            tmp.resize(gb + ub);
+                            ggml_backend_tensor_get(b.ffn_gate_w, tmp.data(), 0, gb);
+                            ggml_backend_tensor_get(b.ffn_up_w, tmp.data() + gb, 0, ub);
+                            ggml_backend_tensor_set(b.ffn_gate_up_w, tmp.data(), 0, tmp.size());
+                        }
+                        if (ctx->params.verbosity >= 1)
+                            fprintf(stderr, "moss_diarize: fused FFN gate+up for %zu LLM layers (%d+%d→%d, type=%s)\n",
+                                    blocks.size(), ff_out, ff_out, 2 * ff_out,
+                                    ggml_type_name(blocks[0].ffn_gate_w->type));
+                    }
                 } else {
                     ggml_free(ctx->fused_ctx);
                     ctx->fused_ctx = nullptr;
-                    for (auto& b : blocks)
+                    for (auto& b : blocks) {
                         b.attn_qkv_w = nullptr;
+                        b.ffn_gate_up_w = nullptr;
+                    }
                 }
             }
         }

@@ -1,0 +1,162 @@
+{
+  "exp_id": "exp01_s1a_jfk_q4kp_b4",
+  "label": "Stage1a Q4K_Pascal b=4",
+  "timestamp_utc": "2026-12-03T21:01:58.691371+00:00",
+  "audio": "samples/jfk.wav",
+  "model": "moss-diarize-q4k_pascal.gguf",
+  "quant_tag": "q4k_pascal",
+  "beam_size": 4,
+  "chunk_seconds": 52,
+  "chunk_overlap": 4,
+  "env_overrides": [],
+  "timing": {
+    "wall_s": 1.8421,
+    "wall_realtime_x": 5.97,
+    "backend_total_s": 1.19,
+    "backend_realtime_x": 9.2,
+    "stages_ms": {
+      "encoder": 197.64,
+      "adaptor": 4.06,
+      "prefill": 42.2,
+      "decode": 941.34,
+      "total": 1189.25
+    },
+    "mel_stft_ms": 5.93,
+    "mel_proj_ms": 9.1,
+    "mel_total_ms": 15.03,
+    "total_generated_tokens": 70,
+    "decode_steps_est": 69,
+    "decode_ms_per_tok": 13.643,
+    "decode_tok_per_s": 73.3,
+    "est_decode_bw_gbs": 38.6,
+    "est_decode_bw_pct_peak": 8.0
+  },
+  "gpu_telemetry": {
+    "baseline_vram_mib": 1048.0,
+    "peak_vram_total_mib": 4388.0,
+    "peak_vram_delta_mib": 3340.0,
+    "gpu_util_pct": {
+      "mean": 43.61,
+      "p50": 48.0,
+      "p95": 90.0,
+      "max": 90.0,
+      "min": 8.0,
+      "n": 28
+    },
+    "mem_ctrl_util_pct": {
+      "mean": 13.36,
+      "p50": 16.0,
+      "p95": 27.0,
+      "max": 27.0,
+      "min": 3.0,
+      "n": 28
+    },
+    "power_w": {
+      "mean": 125.23,
+      "p50": 122.78,
+      "p95": 216.53,
+      "max": 267.14,
+      "min": 77.82,
+      "n": 28
+    },
+    "temp_c": {
+      "mean": 53.54,
+      "p50": 54.0,
+      "p95": 55.0,
+      "max": 55.0,
+      "min": 52.0,
+      "n": 28
+    },
+    "sm_mhz": {
+      "mean": 1896.64,
+      "p50": 1898.0,
+      "p95": 1898.0,
+      "max": 1898.0,
+      "min": 1860.0,
+      "n": 28
+    },
+    "mem_mhz": {
+      "mean": 5112.79,
+      "p50": 5005.0,
+      "p95": 5508.0,
+      "max": 5508.0,
+      "min": 5005.0,
+      "n": 28
+    }
+  },
+  "cpu_telemetry": {
+    "proc_cpu_pct": {
+      "mean": 105.07,
+      "p50": 99.37,
+      "p95": 121.01,
+      "max": 308.92,
+      "min": 42.82,
+      "n": 27
+    },
+    "sys_cpu_pct": {
+      "mean": 27.19,
+      "p50": 27.45,
+      "p95": 29.41,
+      "max": 61.11,
+      "min": 9.62,
+      "n": 28
+    },
+    "per_core_pct": {
+      "cpu0": {
+        "mean": 20.9,
+        "max": 50.0
+      },
+      "cpu1": {
+        "mean": 29.0,
+        "max": 100.0
+      },
+      "cpu2": {
+        "mean": 69.7,
+        "max": 100.0
+      },
+      "cpu3": {
+        "mean": 10.6,
+        "max": 50.0
+      },
+      "cpu4": {
+        "mean": 15.3,
+        "max": 50.0
+      },
+      "cpu5": {
+        "mean": 25.7,
+        "max": 66.7
+      },
+      "cpu6": {
+        "mean": 20.0,
+        "max": 100.0
+      },
+      "cpu7": {
+        "mean": 20.0,
+        "max": 57.1
+      }
+    },
+    "peak_rss_mib": 1018.9,
+    "peak_threads": 11,
+    "mel_stft_threads": [
+      8
+    ],
+    "mel_proj_threads": [
+      8
+    ]
+  },
+  "ggml_notes": {
+    "cuda_graph_disabled_arch": false,
+    "cuda_graph_pascal_enabled": false,
+    "cuda_graph_notes": [],
+    "step_cache_notes": []
+  },
+  "parity": {
+    "exact_match": true,
+    "word_similarity_pct": 100.0,
+    "cand_words": 22,
+    "ref_words": 22,
+    "cand_speaker_turns": 3,
+    "ref_speaker_turns": 3
+  },
+  "transcript": "(Speaker 2) And so, my fellow Americans, (Speaker 2) ask not what your country can do for you, (Speaker 2) ask what you can do for your country."
+}

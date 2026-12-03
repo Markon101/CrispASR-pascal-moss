@@ -246,10 +246,12 @@ std::vector<float> compute(const float* samples, int n_samples, const float* win
     // -----------------------------------------------------------------
     std::vector<float> mel_tn((size_t)T * nmels, 0.0f);
 
-// Independent rows preserve the original reduction order. Keep the
-// author's OpenMP path opt-in until each platform wins the full A/B.
+// Parallelize independent mel-filterbank matrix rows by default on x86;
+// opt out with CRISPASR_MEL_PROJECTION_PARALLEL=0.
 #ifdef _OPENMP
-    const bool projection_parallel = crispasr_env::truthy("CRISPASR_MEL_PROJECTION_PARALLEL");
+    const bool projection_parallel =
+        !crispasr_env::present("CRISPASR_MEL_PROJECTION_PARALLEL") ||
+        crispasr_env::truthy("CRISPASR_MEL_PROJECTION_PARALLEL");
 #endif
     const auto t_projection0 = std::chrono::steady_clock::now();
     int projection_threads = 1;

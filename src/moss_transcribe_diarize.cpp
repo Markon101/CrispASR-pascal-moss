@@ -40,6 +40,7 @@
 #include "core/gguf_loader.h"
 #include "core/ffn.h"
 #include "core/attention.h"
+#include "core/step_graph_cache.h"
 #include "core/mel.h"
 #include "core/bpe.h"
 #include "core/gpu_backend_pref.h"
@@ -196,6 +197,22 @@ struct moss_diarize_vocab {
     std::unordered_map<std::string, int32_t> merge_rank;
 };
 
+struct moss_decode_entry {
+    int lk = 0;
+    int batch_b = 0;
+    bool use_argmax = false;
+    std::vector<uint8_t> meta;
+    ggml_context* ctx0 = nullptr;
+    ggml_cgraph* graph = nullptr;
+    ggml_gallocr_t galloc = nullptr;
+    ggml_tensor* token_ids = nullptr;
+    ggml_tensor* positions = nullptr;
+    ggml_tensor* kv_row = nullptr;
+    ggml_tensor* causal_mask = nullptr;
+    ggml_tensor* logits_out = nullptr;
+    ggml_tensor* argmax_out = nullptr;
+};
+
 struct moss_diarize_context {
     moss_diarize_params params;
     moss_diarize_model model;
@@ -214,6 +231,18 @@ struct moss_diarize_context {
     ggml_tensor* kv_v = nullptr;
     int kv_max_ctx = 0;
     int kv_n_used = 0;
+
+    // Batched per-beam KV cache (beam_k/v[il]: (hd, max_ctx, n_kv, beam_cap))
+    ggml_context* beam_kv_ctx = nullptr;
+    ggml_backend_buffer_t beam_kv_buf = nullptr;
+    std::vector<ggml_tensor*> beam_k;
+    std::vector<ggml_tensor*> beam_v;
+    int beam_kv_max_ctx = 0;
+    int beam_kv_b = 0;
+
+    // Cached Lk-bucketed decode step graphs (Lk % 256 == 0)
+    std::vector<moss_decode_entry> decode_cache;
+    bool decode_cache_ok = true;
 
     int n_threads = 4;
     std::string model_path;
@@ -427,6 +456,112 @@ static void moss_diarize_dft(const float* in, int N, float* out) {
     }
 }
 
+// Zero-alloc Cooley-Tukey 400-point real->complex FFT (400 = 16 x 25).
+// Eliminates ~30 heap vector allocations + runtime cos/sin per STFT frame.
+static void moss_diarize_fft_400(const float* in, float* out) {
+    struct Tables {
+        float c25[13][25];
+        float s25[13][25];
+        float tw_re[16][25];
+        float tw_im[16][25];
+        float w16_re[4][8];
+        float w16_im[4][8];
+        Tables() {
+            const double two_pi = 2.0 * M_PI;
+            for (int k1 = 0; k1 <= 12; k1++) {
+                for (int n1 = 0; n1 < 25; n1++) {
+                    double ang = two_pi * (double)(k1 * n1) / 25.0;
+                    c25[k1][n1] = (float)std::cos(ang);
+                    s25[k1][n1] = (float)(-std::sin(ang));
+                }
+            }
+            for (int n0 = 0; n0 < 16; n0++) {
+                for (int k1 = 0; k1 < 25; k1++) {
+                    double ang = two_pi * (double)(n0 * k1) / 400.0;
+                    tw_re[n0][k1] = (float)std::cos(ang);
+                    tw_im[n0][k1] = (float)(-std::sin(ang));
+                }
+            }
+            for (int st = 0; st < 4; st++) {
+                int half = 1 << st;
+                int len = half << 1;
+                for (int j = 0; j < half; j++) {
+                    double ang = two_pi * (double)j / (double)len;
+                    w16_re[st][j] = (float)std::cos(ang);
+                    w16_im[st][j] = (float)(-std::sin(ang));
+                }
+            }
+        }
+    };
+    static const Tables T;
+    static constexpr int kBitRev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
+    float b_re[16][25];
+    float b_im[16][25];
+    for (int n0 = 0; n0 < 16; n0++) {
+        float col[25];
+        float sum0 = 0.0f;
+        for (int n1 = 0; n1 < 25; n1++) {
+            float v = in[16 * n1 + n0];
+            col[n1] = v;
+            sum0 += v;
+        }
+        b_re[n0][0] = sum0;
+        b_im[n0][0] = 0.0f;
+        for (int k1 = 1; k1 <= 12; k1++) {
+            float re = 0.0f, im = 0.0f;
+            const float* c_row = T.c25[k1];
+            const float* s_row = T.s25[k1];
+            for (int n1 = 0; n1 < 25; n1++) {
+                re += col[n1] * c_row[n1];
+                im += col[n1] * s_row[n1];
+            }
+            b_re[n0][k1] = re;
+            b_im[n0][k1] = im;
+            b_re[n0][25 - k1] = re;
+            b_im[n0][25 - k1] = -im;
+        }
+    }
+
+    for (int k1 = 0; k1 < 25; k1++) {
+        float a_re[16], a_im[16];
+        for (int i = 0; i < 16; i++) {
+            int n0 = kBitRev4[i];
+            float xr = b_re[n0][k1];
+            float xi = b_im[n0][k1];
+            float wr = T.tw_re[n0][k1];
+            float wi = T.tw_im[n0][k1];
+            a_re[i] = xr * wr - xi * wi;
+            a_im[i] = xr * wi + xi * wr;
+        }
+        for (int st = 0; st < 4; st++) {
+            int half = 1 << st;
+            int len = half << 1;
+            for (int base = 0; base < 16; base += len) {
+                for (int j = 0; j < half; j++) {
+                    int p = base + j;
+                    int q = p + half;
+                    float wr = T.w16_re[st][j];
+                    float wi = T.w16_im[st][j];
+                    float vr = a_re[q] * wr - a_im[q] * wi;
+                    float vi = a_re[q] * wi + a_im[q] * wr;
+                    float ur = a_re[p];
+                    float ui = a_im[p];
+                    a_re[p] = ur + vr;
+                    a_im[p] = ui + vi;
+                    a_re[q] = ur - vr;
+                    a_im[q] = ui - vi;
+                }
+            }
+        }
+        for (int k0 = 0; k0 < 16; k0++) {
+            int k = 25 * k0 + k1;
+            out[2 * k] = a_re[k0];
+            out[2 * k + 1] = a_im[k0];
+        }
+    }
+}
+
 static void moss_diarize_fft(float* in, int N, float* out) {
     if (N == 1) {
         out[0] = in[0];
@@ -476,7 +611,11 @@ extern "C" float* moss_diarize_compute_mel(struct moss_diarize_context* ctx, con
         core_mel::build_slaney_fb((int)hp.sample_rate, n_fft, n_mels_val, 0.0f, -1.0f, core_mel::FbLayout::MelsFreqs);
 
     core_mel::FftR2C fft_fn = [](const float* in, int N, float* out) {
-        moss_diarize_fft(const_cast<float*>(in), N, out);
+        if (N == 400) {
+            moss_diarize_fft_400(in, out);
+        } else {
+            moss_diarize_fft(const_cast<float*>(in), N, out);
+        }
     };
     core_mel::Params mel_params;
     mel_params.n_fft = n_fft;
@@ -590,11 +729,13 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, 
     x = ggml_reshape_2d(ctx0, x, T_enc, d);
     x = ggml_cont(ctx0, ggml_transpose(ctx0, x)); // (d, T_enc)
 
-    // Mark conv stem output for diff harness extraction
-    ggml_tensor* conv_out_snap = ggml_cont(ctx0, x);
-    ggml_set_name(conv_out_snap, "conv_stem_out");
-    ggml_set_output(conv_out_snap);
-    ggml_build_forward_expand(gf, conv_out_snap);
+    if (dump_conv) {
+        // Mark conv stem output for diff harness extraction
+        ggml_tensor* conv_out_snap = ggml_cont(ctx0, x);
+        ggml_set_name(conv_out_snap, "conv_stem_out");
+        ggml_set_output(conv_out_snap);
+        ggml_build_forward_expand(gf, conv_out_snap);
+    }
 
     // Add learned position embeddings. pos_embed is ggml ne (d, 1500), may be F16.
     ggml_tensor* pos = ggml_view_2d(ctx0, enc.pos_embed_w, d, T_enc, enc.pos_embed_w->nb[1], 0);
@@ -932,7 +1073,9 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
     attn_p.rope_beta_slow = 1.0f;
     attn_p.attn_scale = 1.0f / std::sqrt((float)head_dim);
     attn_p.qk_norm_eps = hp.llm_rms_eps;
-    attn_p.gqa_mode = core_attn::GQA_MANUAL_CONT;
+    const char* bname = ctx->backend ? ggml_backend_name(ctx->backend) : nullptr;
+    const bool is_vulkan = (bname && std::strncmp(bname, "Vulkan", 6) == 0);
+    attn_p.gqa_mode = is_vulkan ? core_attn::GQA_MANUAL_CONT : core_attn::GQA_NATIVE;
     attn_p.rope_type = GGML_ROPE_TYPE_NEOX;
 
     ggml_tensor* cur = embeds_in;
@@ -951,7 +1094,9 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
         residual = cur;
         h = ggml_rms_norm(ctx0, cur, hp.llm_rms_eps);
         h = ggml_mul(ctx0, h, blk.ffn_norm_w);
-        ggml_tensor* mlp = core_ffn::swiglu(ctx0, h, blk.ffn_gate_w, blk.ffn_up_w, blk.ffn_down_w);
+        ggml_tensor* gate = ggml_mul_mat(ctx0, blk.ffn_gate_w, h);
+        ggml_tensor* up = ggml_mul_mat(ctx0, blk.ffn_up_w, h);
+        ggml_tensor* mlp = ggml_mul_mat(ctx0, blk.ffn_down_w, ggml_swiglu_split(ctx0, gate, up));
         cur = ggml_add(ctx0, residual, mlp);
     }
 
@@ -971,13 +1116,45 @@ static ggml_cgraph* moss_diarize_build_llm_kv_graph(moss_diarize_context* ctx, i
 // KV cache management
 // ===========================================================================
 
+static void moss_decode_cache_clear(moss_diarize_context* ctx) {
+    if (!ctx)
+        return;
+    for (auto& e : ctx->decode_cache) {
+        if (e.galloc)
+            ggml_gallocr_free(e.galloc);
+        if (e.ctx0)
+            ggml_free(e.ctx0);
+    }
+    ctx->decode_cache.clear();
+}
+
+static void moss_beam_kv_free(moss_diarize_context* ctx) {
+    if (!ctx)
+        return;
+    moss_decode_cache_clear(ctx);
+    if (ctx->beam_kv_buf)
+        ggml_backend_buffer_free(ctx->beam_kv_buf);
+    if (ctx->beam_kv_ctx)
+        ggml_free(ctx->beam_kv_ctx);
+    ctx->beam_kv_buf = nullptr;
+    ctx->beam_kv_ctx = nullptr;
+    ctx->beam_k.clear();
+    ctx->beam_v.clear();
+    ctx->beam_kv_max_ctx = 0;
+    ctx->beam_kv_b = 0;
+}
+
 extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_ctx) {
     if (!ctx)
         return false;
+    moss_decode_cache_clear(ctx);
     const auto& hp = ctx->model.hparams;
     const int n_layers = (int)hp.llm_layers;
     const int n_kv = (int)hp.llm_n_kv_heads;
     const int hd = (int)hp.llm_head_dim;
+
+    // Align KV capacity to 256 so Lk % 256 == 0 decode buckets stay within bounds.
+    max_ctx = ((max_ctx + 255) / 256) * 256;
 
     ggml_type kv_type = core_attn::kv_dtype_from_env("moss_diarize");
 
@@ -1185,6 +1362,589 @@ extern "C" float* moss_diarize_run_llm_kv(struct moss_diarize_context* ctx, cons
     ggml_backend_tensor_get(logits_t, result, 0, (size_t)vocab * sizeof(float));
     ctx->kv_n_used = Lk;
     return result;
+}
+
+// ===========================================================================
+// Fast cached single-step decode (Lk % 256 == 0, native GQA, CUDA-Graph safe)
+// ===========================================================================
+
+static int moss_decode_bucket_width() {
+    static const int w = []() {
+        const char* s = std::getenv("CRISPASR_MOSS_DIARIZE_DECODE_WIDTH");
+        if (s && *s) {
+            int v = (int)std::strtol(s, nullptr, 10);
+            if (v > 0)
+                return v;
+        }
+        return 256;
+    }();
+    return w;
+}
+
+static bool moss_fast_decode_enabled(const moss_diarize_context* ctx) {
+    if (!ctx || !ctx->backend || !ctx->decode_cache_ok)
+        return false;
+    const char* fd = std::getenv("CRISPASR_MOSS_DIARIZE_FAST_DECODE");
+    if (fd && fd[0] == '0')
+        return false;
+    if (core_cpu_backend::is_cpu(ctx->backend))
+        return false;
+    const char* bn = ggml_backend_name(ctx->backend);
+    if (bn && std::strncmp(bn, "Vulkan", 6) == 0)
+        return false;
+    return true;
+}
+
+static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ctx, int n_past, int batch_b,
+                                                        bool use_argmax) {
+    if (!moss_fast_decode_enabled(ctx))
+        return nullptr;
+    if (batch_b > 1 && (ctx->beam_kv_b < batch_b || (int)ctx->beam_k.size() != (int)ctx->model.hparams.llm_layers))
+        return nullptr;
+    const int max_k = (batch_b > 1) ? ctx->beam_kv_max_ctx : ctx->kv_max_ctx;
+    const int lk = core_step_cache::bucket_for(n_past + 1, moss_decode_bucket_width(), max_k);
+    if (lk < 0)
+        return nullptr;
+
+    for (auto& e : ctx->decode_cache) {
+        if (e.lk == lk && e.batch_b == batch_b && e.use_argmax == use_argmax)
+            return &e;
+    }
+
+    while (ctx->decode_cache.size() >= 4) {
+        moss_decode_entry& victim = ctx->decode_cache.front();
+        if (victim.galloc)
+            ggml_gallocr_free(victim.galloc);
+        if (victim.ctx0)
+            ggml_free(victim.ctx0);
+        ctx->decode_cache.erase(ctx->decode_cache.begin());
+    }
+
+    const auto& hp = ctx->model.hparams;
+    const auto& llm = ctx->model.llm;
+    const int n_heads = (int)hp.llm_n_heads;
+    const int n_kv_heads = (int)hp.llm_n_kv_heads;
+    const int head_dim = (int)hp.llm_head_dim;
+    const int n_layers = (int)hp.llm_layers;
+    const float attn_scale = 1.0f / std::sqrt((float)head_dim);
+
+    moss_decode_entry e;
+    e.lk = lk;
+    e.batch_b = batch_b;
+    e.use_argmax = use_argmax;
+    const size_t n_nodes = 16384;
+    e.meta.resize(ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false));
+    struct ggml_init_params ip = {e.meta.size(), e.meta.data(), true};
+    e.ctx0 = ggml_init(ip);
+    if (!e.ctx0) {
+        ctx->decode_cache_ok = false;
+        return nullptr;
+    }
+
+    ggml_cgraph* gf = ggml_new_graph_custom(e.ctx0, n_nodes, false);
+
+    e.token_ids = ggml_new_tensor_1d(e.ctx0, GGML_TYPE_I32, batch_b);
+    ggml_set_name(e.token_ids, "decode_token_ids");
+    ggml_set_input(e.token_ids);
+
+    e.positions = ggml_new_tensor_1d(e.ctx0, GGML_TYPE_I32, batch_b);
+    ggml_set_name(e.positions, "decode_positions");
+    ggml_set_input(e.positions);
+
+    if (batch_b == 1) {
+        e.kv_row = e.positions;
+    } else {
+        e.kv_row = ggml_new_tensor_1d(e.ctx0, GGML_TYPE_I32, 1);
+        ggml_set_name(e.kv_row, "decode_kv_row");
+        ggml_set_input(e.kv_row);
+    }
+
+    e.causal_mask = ggml_new_tensor_2d(e.ctx0, GGML_TYPE_F16, lk, 1);
+    ggml_set_name(e.causal_mask, "decode_causal_mask");
+    ggml_set_input(e.causal_mask);
+
+    ggml_tensor* cur = ggml_get_rows(e.ctx0, llm.embed_w, e.token_ids);
+
+    for (int il = 0; il < n_layers; il++) {
+        const auto& blk = llm.blocks[(size_t)il];
+        ggml_tensor* residual = cur;
+
+        ggml_tensor* h = ggml_rms_norm(e.ctx0, cur, hp.llm_rms_eps);
+        h = ggml_mul(e.ctx0, h, blk.attn_norm_w);
+
+        ggml_tensor* Q = ggml_mul_mat(e.ctx0, blk.attn_q_w, h);
+        ggml_tensor* K = ggml_mul_mat(e.ctx0, blk.attn_k_w, h);
+        ggml_tensor* V = ggml_mul_mat(e.ctx0, blk.attn_v_w, h);
+
+        Q = ggml_reshape_3d(e.ctx0, Q, head_dim, n_heads, batch_b);
+        K = ggml_reshape_3d(e.ctx0, K, head_dim, n_kv_heads, batch_b);
+        V = ggml_reshape_3d(e.ctx0, V, head_dim, n_kv_heads, batch_b);
+
+        if (blk.q_norm_w) {
+            Q = ggml_rms_norm(e.ctx0, Q, hp.llm_rms_eps);
+            Q = ggml_mul(e.ctx0, Q, blk.q_norm_w);
+        }
+        if (blk.k_norm_w) {
+            K = ggml_rms_norm(e.ctx0, K, hp.llm_rms_eps);
+            K = ggml_mul(e.ctx0, K, blk.k_norm_w);
+        }
+
+        Q = ggml_rope_ext(e.ctx0, Q, e.positions, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, hp.llm_rope_theta, 1.0f,
+                          0.0f, 1.0f, 32.0f, 1.0f);
+        K = ggml_rope_ext(e.ctx0, K, e.positions, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, hp.llm_rope_theta, 1.0f,
+                          0.0f, 1.0f, 32.0f, 1.0f);
+
+        ggml_tensor* k_new = ggml_reshape_4d(e.ctx0, K, head_dim, 1, n_kv_heads, batch_b);
+        ggml_tensor* v_new = ggml_reshape_4d(e.ctx0, V, head_dim, 1, n_kv_heads, batch_b);
+
+        ggml_tensor* k_dst = nullptr;
+        ggml_tensor* v_dst = nullptr;
+        if (batch_b == 1) {
+            k_dst = ggml_view_3d(e.ctx0, ctx->kv_k, head_dim, ctx->kv_max_ctx, n_kv_heads, ctx->kv_k->nb[1],
+                                 ctx->kv_k->nb[2], (size_t)il * ctx->kv_k->nb[3]);
+            v_dst = ggml_view_3d(e.ctx0, ctx->kv_v, head_dim, ctx->kv_max_ctx, n_kv_heads, ctx->kv_v->nb[1],
+                                 ctx->kv_v->nb[2], (size_t)il * ctx->kv_v->nb[3]);
+        } else {
+            ggml_tensor* bk = ctx->beam_k[(size_t)il];
+            ggml_tensor* bv = ctx->beam_v[(size_t)il];
+            k_dst = (ctx->beam_kv_b == batch_b)
+                        ? bk
+                        : ggml_view_4d(e.ctx0, bk, head_dim, ctx->beam_kv_max_ctx, n_kv_heads, batch_b, bk->nb[1],
+                                       bk->nb[2], bk->nb[3], 0);
+            v_dst = (ctx->beam_kv_b == batch_b)
+                        ? bv
+                        : ggml_view_4d(e.ctx0, bv, head_dim, ctx->beam_kv_max_ctx, n_kv_heads, batch_b, bv->nb[1],
+                                       bv->nb[2], bv->nb[3], 0);
+        }
+
+        ggml_tensor* sr_k = ggml_set_rows(e.ctx0, k_dst, k_new, e.kv_row);
+        ggml_tensor* sr_v = ggml_set_rows(e.ctx0, v_dst, v_new, e.kv_row);
+        ggml_build_forward_expand(gf, sr_k);
+        ggml_build_forward_expand(gf, sr_v);
+
+        ggml_tensor* k_read =
+            ggml_view_4d(e.ctx0, sr_k, head_dim, lk, n_kv_heads, batch_b, k_dst->nb[1], k_dst->nb[2], k_dst->nb[3], 0);
+        ggml_tensor* v_read =
+            ggml_view_4d(e.ctx0, sr_v, head_dim, lk, n_kv_heads, batch_b, v_dst->nb[1], v_dst->nb[2], v_dst->nb[3], 0);
+        if (ggml_is_quantized(k_dst->type)) {
+            k_read = ggml_cast(e.ctx0, k_read, GGML_TYPE_F32);
+            v_read = ggml_cast(e.ctx0, v_read, GGML_TYPE_F32);
+        }
+
+        ggml_tensor* q_fa = ggml_reshape_4d(e.ctx0, Q, head_dim, 1, n_heads, batch_b);
+        ggml_tensor* attn = ggml_flash_attn_ext(e.ctx0, q_fa, k_read, v_read, e.causal_mask, attn_scale, 0.0f, 0.0f);
+        attn = ggml_reshape_2d(e.ctx0, attn, head_dim * n_heads, batch_b);
+        ggml_tensor* attn_out = ggml_mul_mat(e.ctx0, blk.attn_o_w, attn);
+        cur = ggml_add(e.ctx0, residual, attn_out);
+
+        residual = cur;
+        h = ggml_rms_norm(e.ctx0, cur, hp.llm_rms_eps);
+        h = ggml_mul(e.ctx0, h, blk.ffn_norm_w);
+        ggml_tensor* gate = ggml_mul_mat(e.ctx0, blk.ffn_gate_w, h);
+        ggml_tensor* up = ggml_mul_mat(e.ctx0, blk.ffn_up_w, h);
+        ggml_tensor* mlp = ggml_mul_mat(e.ctx0, blk.ffn_down_w, ggml_swiglu_split(e.ctx0, gate, up));
+        cur = ggml_add(e.ctx0, residual, mlp);
+    }
+
+    cur = ggml_rms_norm(e.ctx0, cur, hp.llm_rms_eps);
+    cur = ggml_mul(e.ctx0, cur, llm.final_norm_w);
+    e.logits_out = ggml_mul_mat(e.ctx0, llm.lm_head_w, cur);
+
+    if (use_argmax && batch_b == 1) {
+        e.argmax_out = ggml_argmax(e.ctx0, e.logits_out);
+        ggml_set_name(e.argmax_out, "decode_argmax");
+        ggml_set_output(e.argmax_out);
+        ggml_build_forward_expand(gf, e.argmax_out);
+    } else {
+        ggml_set_name(e.logits_out, "decode_logits");
+        ggml_set_output(e.logits_out);
+        ggml_build_forward_expand(gf, e.logits_out);
+    }
+    e.graph = gf;
+
+    if (!core_step_cache::supports_graph(ctx->backend, e.graph, "moss_diarize")) {
+        ggml_free(e.ctx0);
+        ctx->decode_cache_ok = false;
+        return nullptr;
+    }
+    e.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(ctx->backend));
+    if (!e.galloc || !ggml_gallocr_reserve(e.galloc, e.graph)) {
+        fprintf(stderr, "moss_diarize: decode step gallocr reserve failed at Lk=%d B=%d\n", lk, batch_b);
+        if (e.galloc)
+            ggml_gallocr_free(e.galloc);
+        ggml_free(e.ctx0);
+        ctx->decode_cache_ok = false;
+        return nullptr;
+    }
+    ctx->decode_cache.push_back(std::move(e));
+    return &ctx->decode_cache.back();
+}
+
+static bool moss_run_cached_decode_step(moss_diarize_context* ctx, const int32_t* token_ids, int batch_b, int n_past,
+                                        bool use_argmax, float* out_logits, int32_t* out_argmax) {
+    moss_decode_entry* e = moss_get_or_build_decode_step(ctx, n_past, batch_b, use_argmax);
+    if (!e)
+        return false;
+    if (!ggml_gallocr_alloc_graph(e->galloc, e->graph))
+        return false;
+
+    ggml_backend_tensor_set(e->token_ids, token_ids, 0, (size_t)batch_b * sizeof(int32_t));
+    if (batch_b == 1) {
+        int32_t pos = n_past;
+        ggml_backend_tensor_set(e->positions, &pos, 0, sizeof(int32_t));
+    } else {
+        std::vector<int32_t> pos((size_t)batch_b, n_past);
+        ggml_backend_tensor_set(e->positions, pos.data(), 0, (size_t)batch_b * sizeof(int32_t));
+        int32_t row = n_past;
+        ggml_backend_tensor_set(e->kv_row, &row, 0, sizeof(int32_t));
+    }
+
+    std::vector<ggml_fp16_t> mask;
+    core_step_cache::fill_decode_mask(mask, n_past, e->lk);
+    ggml_backend_tensor_set(e->causal_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+
+    if (ggml_backend_graph_compute(ctx->backend, e->graph) != GGML_STATUS_SUCCESS)
+        return false;
+
+    if (use_argmax && batch_b == 1 && out_argmax) {
+        ggml_backend_tensor_get(e->argmax_out, out_argmax, 0, sizeof(int32_t));
+    } else if (out_logits) {
+        const size_t vocab = (size_t)ctx->model.hparams.llm_vocab_size;
+        ggml_backend_tensor_get(e->logits_out, out_logits, 0, vocab * (size_t)batch_b * sizeof(float));
+    }
+    ctx->kv_n_used = n_past + 1;
+    return true;
+}
+
+static bool moss_beam_kv_ensure(moss_diarize_context* ctx, int max_ctx, int beam_b) {
+    if (!ctx || !ctx->kv_k || beam_b <= 1)
+        return false;
+    if (ctx->beam_kv_buf && ctx->beam_kv_max_ctx >= max_ctx && ctx->beam_kv_b >= beam_b &&
+        ctx->beam_k[0]->type == ctx->kv_k->type)
+        return true;
+
+    moss_beam_kv_free(ctx);
+
+    const auto& hp = ctx->model.hparams;
+    const int n_layers = (int)hp.llm_layers;
+    const int n_kv = (int)hp.llm_n_kv_heads;
+    const int hd = (int)hp.llm_head_dim;
+    const ggml_type kv_type = ctx->kv_k->type;
+
+    struct ggml_init_params gp = {(size_t)(2 * n_layers + 2) * ggml_tensor_overhead(), nullptr, true};
+    ctx->beam_kv_ctx = ggml_init(gp);
+    if (!ctx->beam_kv_ctx)
+        return false;
+
+    ctx->beam_k.resize((size_t)n_layers, nullptr);
+    ctx->beam_v.resize((size_t)n_layers, nullptr);
+    for (int il = 0; il < n_layers; il++) {
+        ctx->beam_k[(size_t)il] = ggml_new_tensor_4d(ctx->beam_kv_ctx, kv_type, hd, max_ctx, n_kv, beam_b);
+        ctx->beam_v[(size_t)il] = ggml_new_tensor_4d(ctx->beam_kv_ctx, kv_type, hd, max_ctx, n_kv, beam_b);
+    }
+
+    ctx->beam_kv_buf = ggml_backend_alloc_ctx_tensors(ctx->beam_kv_ctx, ctx->backend);
+    if (!ctx->beam_kv_buf) {
+        fprintf(stderr, "moss_diarize: beam kv alloc failed for max_ctx=%d B=%d\n", max_ctx, beam_b);
+        moss_beam_kv_free(ctx);
+        return false;
+    }
+    ctx->beam_kv_max_ctx = max_ctx;
+    ctx->beam_kv_b = beam_b;
+    return true;
+}
+
+static bool moss_beam_kv_broadcast_prompt(moss_diarize_context* ctx, int n_prompt, int beam_b) {
+    if (!ctx || n_prompt <= 0 || beam_b <= 0)
+        return true;
+    const auto& hp = ctx->model.hparams;
+    const int n_layers = (int)hp.llm_layers;
+    const int n_kv = (int)hp.llm_n_kv_heads;
+    const int hd = (int)hp.llm_head_dim;
+
+    const size_t n_ops = (size_t)n_layers * (size_t)beam_b * 2;
+    const size_t n_nodes = n_ops * 4 + 64;
+    std::vector<uint8_t> meta(ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false));
+    struct ggml_init_params gp = {meta.size(), meta.data(), true};
+    ggml_context* ctx0 = ggml_init(gp);
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, n_nodes, false);
+
+    for (int il = 0; il < n_layers; il++) {
+        ggml_tensor* src_k = ggml_view_4d(ctx0, ctx->kv_k, hd, n_prompt, n_kv, 1, ctx->kv_k->nb[1], ctx->kv_k->nb[2],
+                                          ctx->kv_k->nb[3], (size_t)il * ctx->kv_k->nb[3]);
+        ggml_tensor* src_v = ggml_view_4d(ctx0, ctx->kv_v, hd, n_prompt, n_kv, 1, ctx->kv_v->nb[1], ctx->kv_v->nb[2],
+                                          ctx->kv_v->nb[3], (size_t)il * ctx->kv_v->nb[3]);
+        ggml_tensor* bk = ctx->beam_k[(size_t)il];
+        ggml_tensor* bv = ctx->beam_v[(size_t)il];
+        for (int b = 0; b < beam_b; b++) {
+            ggml_tensor* dst_k =
+                ggml_view_4d(ctx0, bk, hd, n_prompt, n_kv, 1, bk->nb[1], bk->nb[2], bk->nb[3], (size_t)b * bk->nb[3]);
+            ggml_tensor* dst_v =
+                ggml_view_4d(ctx0, bv, hd, n_prompt, n_kv, 1, bv->nb[1], bv->nb[2], bv->nb[3], (size_t)b * bv->nb[3]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_k, dst_k));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_v, dst_v));
+        }
+    }
+
+    const bool ok = core_step_cache::supports_graph(ctx->backend, gf, "moss_diarize_beam_bcast") &&
+                    ggml_backend_graph_compute(ctx->backend, gf) == GGML_STATUS_SUCCESS;
+    ggml_free(ctx0);
+    return ok;
+}
+
+static bool moss_beam_kv_copy_suffix(moss_diarize_context* ctx, int n_prompt, int n_rows,
+                                     const std::vector<std::pair<int, int>>& pairs) {
+    if (n_rows <= 0 || pairs.empty())
+        return true;
+    const auto& hp = ctx->model.hparams;
+    const int n_layers = (int)hp.llm_layers;
+    const int n_kv = (int)hp.llm_n_kv_heads;
+    const int hd = (int)hp.llm_head_dim;
+
+    const size_t n_ops = (size_t)n_layers * pairs.size() * 2;
+    const size_t n_nodes = n_ops * 4 + 64;
+    std::vector<uint8_t> meta(ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false));
+    struct ggml_init_params gp = {meta.size(), meta.data(), true};
+    ggml_context* ctx0 = ggml_init(gp);
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx0, n_nodes, false);
+
+    for (int il = 0; il < n_layers; il++) {
+        ggml_tensor* bk = ctx->beam_k[(size_t)il];
+        ggml_tensor* bv = ctx->beam_v[(size_t)il];
+        const size_t row_off = (size_t)n_prompt * bk->nb[1];
+        for (const auto& pr : pairs) {
+            const int src_slot = pr.first;
+            const int dst_slot = pr.second;
+            ggml_tensor* sk = ggml_view_4d(ctx0, bk, hd, n_rows, n_kv, 1, bk->nb[1], bk->nb[2], bk->nb[3],
+                                           row_off + (size_t)src_slot * bk->nb[3]);
+            ggml_tensor* dk = ggml_view_4d(ctx0, bk, hd, n_rows, n_kv, 1, bk->nb[1], bk->nb[2], bk->nb[3],
+                                           row_off + (size_t)dst_slot * bk->nb[3]);
+            ggml_tensor* sv = ggml_view_4d(ctx0, bv, hd, n_rows, n_kv, 1, bv->nb[1], bv->nb[2], bv->nb[3],
+                                           row_off + (size_t)src_slot * bv->nb[3]);
+            ggml_tensor* dv = ggml_view_4d(ctx0, bv, hd, n_rows, n_kv, 1, bv->nb[1], bv->nb[2], bv->nb[3],
+                                           row_off + (size_t)dst_slot * bv->nb[3]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, sk, dk));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, sv, dv));
+        }
+    }
+
+    const bool ok = (ggml_backend_graph_compute(ctx->backend, gf) == GGML_STATUS_SUCCESS);
+    ggml_free(ctx0);
+    return ok;
+}
+
+// Batched HF-semantics beam search (_beam_search) with persistent per-beam KV slots.
+static bool moss_diarize_beam_batched(moss_diarize_context* ctx, const float* prefill_logits, int n_prompt,
+                                      int max_new, int vocab, int eos_id, std::vector<int32_t>& out_tokens) {
+    const int B = std::max(1, ctx->beam_size);
+    if (!moss_fast_decode_enabled(ctx) || ggml_is_quantized(ctx->kv_k->type))
+        return false;
+    if (!moss_beam_kv_ensure(ctx, ctx->kv_max_ctx, B))
+        return false;
+    if (!moss_beam_kv_broadcast_prompt(ctx, n_prompt, B))
+        return false;
+
+    const int V = vocab;
+    const int K = 2 * B;
+    const float NEG = -1.0e9f;
+
+    struct Beam {
+        std::vector<int32_t> tokens;
+        float score = 0.0f;
+        int slot = 0;
+    };
+    struct Cand {
+        float s = 0.0f;
+        int beam = 0;
+        int tok = 0;
+    };
+
+    std::vector<Beam> running(1);
+    running[0].slot = 0;
+    std::vector<std::vector<float>> logits(1, std::vector<float>(prefill_logits, prefill_logits + V));
+    std::vector<Beam> fin(B);
+    for (auto& f : fin)
+        f.score = NEG;
+    std::vector<bool> fin_done(B, false);
+    bool heur_unsat = true;
+
+    std::vector<float> lsm;
+    std::vector<float> step_logits((size_t)B * (size_t)V);
+
+    for (int cur = 0; cur < max_new; cur++) {
+        std::vector<Cand> top;
+        top.reserve((size_t)K + 1);
+        for (size_t b = 0; b < running.size(); b++) {
+            if (logits[b].empty())
+                continue;
+            const std::vector<float>& lg = logits[b];
+            const double logZ = core_beam_decode::detail::compute_logZ(lg.data(), V);
+            lsm.resize((size_t)V);
+            for (int v = 0; v < V; v++)
+                lsm[(size_t)v] = (float)((double)lg[(size_t)v] - logZ);
+            const float base = running[b].score;
+            for (int v = 0; v < V; v++) {
+                const float sc = lsm[(size_t)v] + base;
+                if ((int)top.size() == K && !(sc > top.back().s))
+                    continue;
+                Cand c{sc, (int)b, v};
+                auto it =
+                    std::upper_bound(top.begin(), top.end(), c, [](const Cand& a, const Cand& x) { return a.s > x.s; });
+                top.insert(it, c);
+                if ((int)top.size() > K)
+                    top.pop_back();
+            }
+        }
+        const int nk = (int)top.size();
+        if (nk == 0)
+            break;
+
+        std::vector<char> hits((size_t)nk);
+        bool all_hit = true;
+        for (int k = 0; k < nk; k++) {
+            hits[(size_t)k] = (top[(size_t)k].tok == eos_id) || (cur + 1 >= max_new);
+            all_hit = all_hit && hits[(size_t)k];
+        }
+        auto make = [&](const Cand& c) {
+            Beam h;
+            const Beam& par = running[(size_t)c.beam];
+            h.tokens = par.tokens;
+            h.tokens.push_back(c.tok);
+            h.slot = par.slot;
+            return h;
+        };
+
+        {
+            std::vector<std::pair<float, int>> merged;
+            for (int i = 0; i < B; i++)
+                merged.push_back({fin[(size_t)i].score, i});
+            for (int k = 0; k < nk; k++) {
+                float sc = top[(size_t)k].s / (float)(cur + 1);
+                if (!heur_unsat)
+                    sc += NEG;
+                if (!(k < B && hits[(size_t)k]))
+                    sc += NEG;
+                merged.push_back({sc, B + k});
+            }
+            std::stable_sort(
+                merged.begin(), merged.end(),
+                [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+            std::vector<Beam> nf(B);
+            std::vector<bool> nd(B);
+            for (int i = 0; i < B; i++) {
+                const int idx = merged[(size_t)i].second;
+                if (idx < B) {
+                    nf[(size_t)i] = fin[(size_t)idx];
+                    nd[(size_t)i] = fin_done[(size_t)idx];
+                } else {
+                    const int k = idx - B;
+                    nf[(size_t)i] = make(top[(size_t)k]);
+                    nd[(size_t)i] = k < B && hits[(size_t)k];
+                }
+                nf[(size_t)i].score = merged[(size_t)i].first;
+            }
+            fin = std::move(nf);
+            fin_done = std::move(nd);
+        }
+
+        std::vector<int> order((size_t)nk);
+        for (int k = 0; k < nk; k++)
+            order[(size_t)k] = k;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return top[(size_t)a].s + (hits[(size_t)a] ? NEG : 0.0f) >
+                   top[(size_t)b].s + (hits[(size_t)b] ? NEG : 0.0f);
+        });
+        std::vector<Beam> next;
+        for (int i = 0; i < std::min(B, nk); i++) {
+            const int k = order[(size_t)i];
+            Beam h = make(top[(size_t)k]);
+            h.score = top[(size_t)k].s + (hits[(size_t)k] ? NEG : 0.0f);
+            next.push_back(std::move(h));
+        }
+        running = std::move(next);
+
+        const float best_running = running.empty() ? NEG : running[0].score / (float)(cur + 1);
+        float worst = fin[0].score;
+        for (const auto& f : fin)
+            worst = std::min(worst, f.score);
+        bool any = false;
+        for (int i = 0; i < B; i++)
+            any = any || best_running > (fin_done[(size_t)i] ? worst : NEG);
+        heur_unsat = heur_unsat && any;
+        if (!heur_unsat || all_hit)
+            break;
+
+        // Assign persistent beam KV slots, preserving one child per parent zero-copy.
+        std::vector<int> par_slots(running.size());
+        for (size_t b = 0; b < running.size(); b++)
+            par_slots[b] = running[b].slot;
+
+        std::vector<bool> used((size_t)B, false);
+        for (size_t b = 0; b < running.size(); b++) {
+            int ps = par_slots[b];
+            if (ps >= 0 && ps < B && !used[(size_t)ps]) {
+                used[(size_t)ps] = true;
+                running[b].slot = ps;
+            } else {
+                running[b].slot = -1;
+            }
+        }
+        std::vector<std::pair<int, int>> copy_pairs;
+        for (size_t b = 0; b < running.size(); b++) {
+            if (running[b].slot >= 0)
+                continue;
+            int free_slot = -1;
+            for (int u = 0; u < B; u++) {
+                if (!used[(size_t)u]) {
+                    free_slot = u;
+                    used[(size_t)u] = true;
+                    break;
+                }
+            }
+            if (free_slot < 0)
+                return false;
+            running[b].slot = free_slot;
+            if (cur > 0)
+                copy_pairs.push_back({par_slots[b], free_slot});
+        }
+        // Only copy the generated suffix [n_prompt .. n_prompt + cur); the prompt prefix
+        // [0 .. n_prompt) is already broadcast cleanly across all B slots.
+        if (cur > 0 && !copy_pairs.empty()) {
+            if (!moss_beam_kv_copy_suffix(ctx, n_prompt, cur, copy_pairs))
+                return false;
+        }
+
+        // Batched next-token step across all B slots (including dummy slots for dropped beams).
+        // Pass 1 token IDs matching slot index b -> read back logits for beam at slot b.
+        std::vector<int32_t> slot_toks((size_t)B, 0);
+        std::vector<int> slot_to_beam((size_t)B, -1);
+        bool any_active = false;
+        for (size_t b = 0; b < running.size(); b++) {
+            int s = running[b].slot;
+            slot_to_beam[(size_t)s] = (int)b;
+            if (running[b].score > 0.5f * NEG && !running[b].tokens.empty()) {
+                slot_toks[(size_t)s] = running[b].tokens.back();
+                any_active = true;
+            }
+        }
+        logits.assign(running.size(), {});
+        if (!any_active)
+            continue;
+
+        const int n_past = n_prompt + cur;
+        if (!moss_run_cached_decode_step(ctx, slot_toks.data(), B, n_past, /*use_argmax=*/false, step_logits.data(),
+                                         nullptr))
+            return false;
+        for (int s = 0; s < B; s++) {
+            int b = slot_to_beam[(size_t)s];
+            if (b >= 0 && running[(size_t)b].score > 0.5f * NEG) {
+                const float* row = step_logits.data() + (size_t)s * (size_t)V;
+                logits[(size_t)b].assign(row, row + V);
+            }
+        }
+    }
+    out_tokens = fin[0].tokens;
+    return true;
 }
 
 // ===========================================================================
@@ -1400,7 +2160,11 @@ static char* moss_diarize_impl(struct moss_diarize_context* ctx, const float* sa
     }
 
     int vocab = 0;
-    float* logits = moss_diarize_run_llm_kv(ctx, text_embeds, n_prompt, 0, nullptr, &vocab);
+    float* logits = nullptr;
+    {
+        moss_diarize_bench_stage _b("prefill");
+        logits = moss_diarize_run_llm_kv(ctx, text_embeds, n_prompt, 0, nullptr, &vocab);
+    }
     free(text_embeds);
     if (!logits)
         return nullptr;
@@ -1409,75 +2173,122 @@ static char* moss_diarize_impl(struct moss_diarize_context* ctx, const float* sa
     std::vector<int32_t> generated;
     if (ctx->beam_size > 1 && ctx->temperature > 0.0f && ctx->params.verbosity >= 1)
         fprintf(stderr, "moss_diarize: beam search active; sampling settings ignored\n");
-    if (ctx->beam_size > 1) {
-        auto replay = [&vocab](moss_diarize_context* c, const int32_t* toks, int n, int prompt_len) -> float* {
-            float* emb = moss_diarize_embed_tokens(c, toks, n);
-            if (!emb)
-                return nullptr;
-            int dummy = 0;
-            float* lg = moss_diarize_run_llm_kv(c, emb, n, prompt_len, &dummy, &vocab);
-            std::free(emb);
-            return lg;
-        };
-        core_beam_decode::Config cfg;
-        cfg.max_new_tokens = max_new;
-        cfg.eos_id = (int)hp.im_end_id;
-        cfg.vocab_size = vocab;
-        cfg.beam_size = ctx->beam_size;
-        cfg.prompt_len = n_prompt;
-        auto br = core_beam_decode::run_with_probs(ctx, logits, replay, cfg);
-        generated = std::move(br.tokens);
-        logits = nullptr;
-        if (!generated.empty() && generated.back() == (int)hp.im_end_id)
-            generated.pop_back();
-    } else {
-        const bool sampling = ctx->temperature > 0.0f;
-        core_logit_sampler::Params sp;
-        sp.temperature = ctx->temperature;
-        sp.top_k = ctx->top_k;
-        sp.top_p = ctx->top_p;
-        std::mt19937_64 rng(ctx->seed != 0 ? ctx->seed : (uint64_t)std::random_device{}());
-        for (int step = 0; step < max_new; step++) {
-            // NaN-robust argmax (see canary_qwen note): seed -inf, skip non-finite,
-            // abort if the whole row is non-finite. Sampling (#564) also skips
-            // non-finite logits and returns -1 for an all-non-finite row.
-            int best_id = -1;
-            float best_val = -std::numeric_limits<float>::infinity();
-            if (sampling) {
-                best_id = core_logit_sampler::sample(logits, vocab, sp, rng);
-                if (best_id >= 0)
-                    best_val = logits[best_id];
-            } else {
-                for (int i = 0; i < vocab; i++)
-                    if (std::isfinite(logits[i]) && logits[i] > best_val) {
-                        best_val = logits[i];
-                        best_id = i;
-                    }
+    {
+        moss_diarize_bench_stage _b("decode");
+        if (ctx->beam_size > 1) {
+            const char* leg_env = std::getenv("CRISPASR_MOSS_DIARIZE_LEGACY_BEAM");
+            const bool force_legacy = (leg_env && leg_env[0] == '1');
+            bool used_batched = false;
+            if (!force_legacy) {
+                used_batched = moss_diarize_beam_batched(ctx, logits, n_prompt, max_new, vocab, (int)hp.im_end_id,
+                                                         generated);
+                if (used_batched) {
+                    free(logits);
+                    logits = nullptr;
+                }
             }
-            if (best_id < 0) {
-                free(logits);
+            if (!used_batched) {
+                auto replay = [&vocab](moss_diarize_context* c, const int32_t* toks, int n, int prompt_len) -> float* {
+                    float* emb = moss_diarize_embed_tokens(c, toks, n);
+                    if (!emb)
+                        return nullptr;
+                    int dummy = 0;
+                    float* lg = moss_diarize_run_llm_kv(c, emb, n, prompt_len, &dummy, &vocab);
+                    std::free(emb);
+                    return lg;
+                };
+                core_beam_decode::Config cfg;
+                cfg.max_new_tokens = max_new;
+                cfg.eos_id = (int)hp.im_end_id;
+                cfg.vocab_size = vocab;
+                cfg.beam_size = ctx->beam_size;
+                cfg.prompt_len = n_prompt;
+                auto br = core_beam_decode::run_with_probs(ctx, logits, replay, cfg);
+                generated = std::move(br.tokens);
                 logits = nullptr;
-                fprintf(stderr, "moss_diarize: non-finite logits at step %d — aborting decode\n", step);
-                break;
             }
-            free(logits);
-            logits = nullptr;
-            if (ctx->params.verbosity >= 2 && step < 10)
-                fprintf(stderr, "moss_diarize: step %d argmax=%d (%.4f)\n", step, best_id, best_val);
-            if (best_id == (int)hp.im_end_id)
-                break;
-            generated.push_back(best_id);
-            float* next_emb = moss_diarize_embed_tokens(ctx, &best_id, 1);
-            if (!next_emb)
-                break;
-            int dummy = 0;
-            logits = moss_diarize_run_llm_kv(ctx, next_emb, 1, n_prompt + (int)generated.size() - 1, &dummy, &vocab);
-            free(next_emb);
-            if (!logits)
-                break;
+            if (!generated.empty() && generated.back() == (int)hp.im_end_id)
+                generated.pop_back();
+        } else {
+            const bool sampling = ctx->temperature > 0.0f;
+            core_logit_sampler::Params sp;
+            sp.temperature = ctx->temperature;
+            sp.top_k = ctx->top_k;
+            sp.top_p = ctx->top_p;
+            std::mt19937_64 rng(ctx->seed != 0 ? ctx->seed : (uint64_t)std::random_device{}());
+            int32_t cached_argmax = -1;
+            bool have_argmax = false;
+
+            for (int step = 0; step < max_new; step++) {
+                // NaN-robust argmax (see canary_qwen note): seed -inf, skip non-finite,
+                // abort if the whole row is non-finite. Sampling (#564) also skips
+                // non-finite logits and returns -1 for an all-non-finite row.
+                int best_id = -1;
+                float best_val = 0.0f;
+                if (have_argmax) {
+                    if (cached_argmax >= 0 && cached_argmax < vocab)
+                        best_id = cached_argmax;
+                    have_argmax = false;
+                } else {
+                    best_val = -std::numeric_limits<float>::infinity();
+                    if (sampling) {
+                        best_id = core_logit_sampler::sample(logits, vocab, sp, rng);
+                        if (best_id >= 0)
+                            best_val = logits[best_id];
+                    } else {
+                        for (int i = 0; i < vocab; i++)
+                            if (std::isfinite(logits[i]) && logits[i] > best_val) {
+                                best_val = logits[i];
+                                best_id = i;
+                            }
+                    }
+                    free(logits);
+                    logits = nullptr;
+                }
+                if (best_id < 0) {
+                    fprintf(stderr, "moss_diarize: non-finite logits at step %d — aborting decode\n", step);
+                    break;
+                }
+                if (ctx->params.verbosity >= 2 && step < 10)
+                    fprintf(stderr, "moss_diarize: step %d argmax=%d (%.4f)\n", step, best_id, best_val);
+                if (best_id == (int)hp.im_end_id)
+                    break;
+                generated.push_back(best_id);
+                if (step + 1 >= max_new)
+                    break;
+
+                const int n_past = n_prompt + (int)generated.size() - 1;
+                if (moss_fast_decode_enabled(ctx)) {
+                    const bool use_argmax = !sampling && ctx->params.verbosity < 2;
+                    if (use_argmax) {
+                        int32_t arg_id = -1;
+                        if (moss_run_cached_decode_step(ctx, &best_id, 1, n_past, true, nullptr, &arg_id)) {
+                            cached_argmax = arg_id;
+                            have_argmax = true;
+                            continue;
+                        }
+                    } else {
+                        float* buf = (float*)malloc((size_t)vocab * sizeof(float));
+                        if (buf && moss_run_cached_decode_step(ctx, &best_id, 1, n_past, false, buf, nullptr)) {
+                            logits = buf;
+                            continue;
+                        }
+                        free(buf);
+                    }
+                }
+
+                float* next_emb = moss_diarize_embed_tokens(ctx, &best_id, 1);
+                if (!next_emb)
+                    break;
+                int dummy = 0;
+                logits = moss_diarize_run_llm_kv(ctx, next_emb, 1, n_past, &dummy, &vocab);
+                free(next_emb);
+                if (!logits)
+                    break;
+            }
+            if (logits)
+                free(logits);
         }
-        if (logits)
-            free(logits);
     }
 
     // 8. Detokenize
@@ -1642,6 +2453,8 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char* 
 extern "C" void moss_diarize_free(struct moss_diarize_context* ctx) {
     if (!ctx)
         return;
+    moss_beam_kv_free(ctx);
+    moss_decode_cache_clear(ctx);
     if (ctx->kv_buf)
         ggml_backend_buffer_free(ctx->kv_buf);
     if (ctx->kv_ctx)

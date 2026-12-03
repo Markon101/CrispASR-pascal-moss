@@ -1,4 +1,50 @@
-# Repository Instructions
+# Pascal-MOSS Fork Instructions (`CrispASR-pascal-moss`)
+
+This fork (`Markon101/CrispASR-pascal-moss`, active branch `pascal-moss-opt`) targets high-throughput `moss-diarize` / MOSS inference on NVIDIA Pascal (`sm_61`, GTX 1080 Ti) while tracking `upstream` (`CrispStrobe/CrispASR`) cleanly.
+
+## Git Remotes & Upstream Sync
+- `origin` → `https://github.com/Markon101/CrispASR-pascal-moss.git`
+- `upstream` → `https://github.com/CrispStrobe/CrispASR.git` (push `DISABLED`)
+- Keep `main` a fast-forward mirror of `upstream/main`; develop all fork changes on `pascal-moss-opt` (and `ggml` Pascal changes on `Markon101/ggml-pascal-moss` branch `pascal-moss-opt`).
+- Upstream sync:
+  `git fetch upstream && git checkout main && git merge --ff-only upstream/main && git push origin main && git checkout pascal-moss-opt && git merge main && git submodule update --init --recursive`
+
+## Target Hardware & Required Toolchain
+- **GPU:** NVIDIA GeForce GTX 1080 Ti (`sm_61`, 11 GiB GDDR5X @ 484 GB/s, 28 SMs, 3584 CUDA cores, ~45 TOPS INT8 `__dp4a`, no Tensor Cores, 1:64 FP16).
+- **CPU:** Intel Core i7-6700K (4C / 8T Skylake, AVX2 + FMA + F16C).
+- **CRITICAL toolchain warning:** System `/opt/cuda/bin/nvcc` is CUDA 13.5 (dropped `sm_61`) and `/usr/bin/g++` is GCC 16.2 (incompatible with CUDA 12.4). Always use the Conda `llama-turbo-61` compilers AND override Conda's default `-march=nocona`:
+  ```bash
+  cmake -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=/home/anon/micromamba/envs/llama-turbo-61/bin/x86_64-conda-linux-gnu-cc \
+    -DCMAKE_CXX_COMPILER=/home/anon/micromamba/envs/llama-turbo-61/bin/x86_64-conda-linux-gnu-c++ \
+    -DCMAKE_CUDA_COMPILER=/home/anon/micromamba/envs/llama-turbo-61/bin/nvcc \
+    -DCMAKE_CUDA_HOST_COMPILER=/home/anon/micromamba/envs/llama-turbo-61/bin/x86_64-conda-linux-gnu-c++ \
+    -DCMAKE_C_FLAGS="-march=native -mavx2 -mfma -O3" \
+    -DCMAKE_CXX_FLAGS="-march=native -mavx2 -mfma -O3" \
+    -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined -Wl,-rpath,/home/anon/micromamba/envs/llama-turbo-61/lib -Wl,-rpath-link,/home/anon/micromamba/envs/llama-turbo-61/lib:/home/anon/micromamba/envs/llama-turbo-61/targets/x86_64-linux/lib:/home/anon/micromamba/envs/llama-turbo-61/targets/x86_64-linux/lib/stubs" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--allow-shlib-undefined -Wl,-rpath,/home/anon/micromamba/envs/llama-turbo-61/lib -Wl,-rpath-link,/home/anon/micromamba/envs/llama-turbo-61/lib:/home/anon/micromamba/envs/llama-turbo-61/targets/x86_64-linux/lib:/home/anon/micromamba/envs/llama-turbo-61/targets/x86_64-linux/lib/stubs" \
+    -DCMAKE_CUDA_ARCHITECTURES=61-real \
+    -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON -DGGML_CUDA_NCCL=OFF \
+    -DGGML_CUDA_COMPRESSION_MODE=speed -DCRISPASR_BUILD_TESTS=OFF \
+    -DCMAKE_DISABLE_FIND_PACKAGE_BLAS=ON -DCMAKE_DISABLE_FIND_PACKAGE_CBLAS=ON \
+    -DSENTENCEPIECE_LIB="" -DCRISPASR_AMR=OFF -DCRISPASR_OPUS=OFF -DLAME_LIBRARY="" -DOPUS_LIBRARY=""
+  ninja -C build -j 8 crispasr crispasr-quantize
+  ```
+
+## Experiment & A/B Discipline
+- **Never run two GPU benchmarks concurrently** (timings and `nvidia-smi` telemetry will collide).
+- Benchmark every stage with `python3 experiments/bench_moss.py ...`, saving receipts under `experiments/runs/<exp_id>.json` and regenerating `experiments/RESULTS.md` (`python3 experiments/bench_moss.py --summarize`).
+- Gate every optimization on **both** latency/bandwidth and transcript parity against the golden F16 baseline on `samples/jfk.wav`, `samples/multispeaker.wav`, and a 60s YouTube speech clip.
+- Preserve runtime kill switches so every optimization stays A/B-testable:
+  - `CRISPASR_MOSS_DIARIZE_FAST_DECODE=0` — disable cached `Lk%256` step graph & in-graph `get_rows`/`argmax`
+  - `CRISPASR_MOSS_DIARIZE_LEGACY_BEAM=1` — revert to `core_beam_decode::run_with_probs` O(B·T²) replay
+  - `CRISPASR_MOSS_DIARIZE_NO_FUSE_QKV=1` — disable load-time fused LLM QKV weights
+  - `GGML_CUDA_DISABLE_GRAPHS=1` / `GGML_CUDA_DISABLE_FUSION=1` / `GGML_CUDA_PASCAL_FUSE_MMVQ=0`
+
+---
+
+# Repository Instructions (Upstream CrispASR)
 
 - When asked to check a GitHub issue, read the whole issue before acting: the description, all comments, linked comments, and recent owner/reporter follow-ups. Treat issue comments as part of the requirements, not optional context.
 

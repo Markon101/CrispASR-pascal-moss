@@ -338,7 +338,12 @@ def run_benchmark(args) -> dict:
     if args.llm_bytes_per_tok:
         llm_bytes = args.llm_bytes_per_tok
     kv_quant = env.get("CRISPASR_KV_QUANT", "f16").lower()
-    kv_bytes_per_tok = 60928.0 if kv_quant == "q8_0" else 114688.0
+    if kv_quant == "q8_0":
+        kv_bytes_per_tok = 60928.0
+    elif kv_quant == "q4_0":
+        kv_bytes_per_tok = 32256.0
+    else:
+        kv_bytes_per_tok = 114688.0
     avg_prompt = statistics.mean(parsed["prompt_tokens"]) if parsed["prompt_tokens"] else 200.0
     avg_gen = statistics.mean(parsed["generated_tokens"]) if parsed["generated_tokens"] else 100.0
     avg_ctx = avg_prompt + 0.5 * avg_gen

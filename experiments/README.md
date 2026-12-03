@@ -51,8 +51,8 @@ python3 experiments/bench_moss.py --summarize
 - **Estimated decode memory bandwidth (`est_decode_bw_gbs`):**
   - Approximates bytes moved from VRAM per decode step (`llm_weights_bytes + batch * avg_kv_bytes`) divided by measured per-step decode time (`decode_ms / n_steps`), expressed in GB/s and `% of 484 GB/s` (GTX 1080 Ti GDDR5X theoretical peak).
   - Model weight read footprints per decode step (28 Qwen3-0.6B layers + tied `1024 x 151936` `lm_head`):
-    - `F16`: `~1.20 GB` (`438M + 155.6M` params × 2 B)
-    - `q8_pascal` (`q8_0` LLM + `q8_0` tied `lm_head`): `~0.633 GB`
+    - `F16`: `~1.187 GB` (`438M + 155.6M` params × 2 B)
+    - `q8_pascal` (`q8_0` LLM + `q8_0` tied `lm_head`): `~0.630 GB`
     - `q4k_pascal` (`q4_k` LLM + `q8_0` tied `lm_head`): `~0.413 GB`
   - KV cache read per step (28 layers × 8 KV heads × 128 hd × 2 (K+V)):
-    - `F16` KV = `114,688 B/token`, `Q8_0` KV = `60,928 B/token` (`34 B/32 elems`).
+    - `F16` KV = `114,688 B/token`, `Q8_0` KV = `60,928 B/token` (`34 B/32 elems`), `Q4_0` KV = `32,256 B/token` (`18 B/32 elems`).

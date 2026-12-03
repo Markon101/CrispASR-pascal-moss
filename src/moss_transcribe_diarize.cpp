@@ -218,6 +218,8 @@ struct moss_decode_entry {
     ggml_tensor* topk_vals = nullptr;
     ggml_tensor* topk_probs = nullptr;
 };
+static_assert(std::is_nothrow_move_constructible_v<moss_decode_entry>,
+              "moss_decode_entry must stay noexcept-movable so e.meta.data() never reallocates on vector moves");
 
 struct moss_diarize_context {
     moss_diarize_params params;
@@ -762,6 +764,8 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, 
     x = ggml_add(ctx0, x, pos);
 
     const float attn_scale = 1.0f / std::sqrt((float)head_dim);
+    const char* enc_bname = ctx->backend ? ggml_backend_name(ctx->backend) : nullptr;
+    const bool enc_is_cuda = (enc_bname && std::strncmp(enc_bname, "CUDA", 4) == 0);
 
     // 24 transformer layers with global attention (no windowing)
     for (uint32_t il = 0; il < hp.enc_layers; il++) {
@@ -779,8 +783,6 @@ static ggml_cgraph* moss_diarize_build_encoder_graph(moss_diarize_context* ctx, 
         Q = ggml_permute(ctx0, ggml_reshape_3d(ctx0, Q, head_dim, n_heads, T_enc), 0, 2, 1, 3); // (hd, T, n_h)
         K = ggml_permute(ctx0, ggml_reshape_3d(ctx0, K, head_dim, n_heads, T_enc), 0, 2, 1, 3);
         V = ggml_permute(ctx0, ggml_reshape_3d(ctx0, V, head_dim, n_heads, T_enc), 0, 2, 1, 3);
-        const char* enc_bname = ctx->backend ? ggml_backend_name(ctx->backend) : nullptr;
-        const bool enc_is_cuda = (enc_bname && std::strncmp(enc_bname, "CUDA", 4) == 0);
         if (!ctx->enc_use_flash || !enc_is_cuda) {
             Q = ggml_cont(ctx0, Q);
             K = ggml_cont(ctx0, K);
@@ -1239,9 +1241,22 @@ static void moss_beam_kv_free(moss_diarize_context* ctx) {
 }
 
 extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_ctx) {
-    if (!ctx)
+    if (!ctx || max_ctx <= 0)
         return false;
-    moss_decode_cache_clear(ctx);
+    moss_beam_kv_free(ctx);
+    if (ctx->kv_buf) {
+        ggml_backend_buffer_free(ctx->kv_buf);
+        ctx->kv_buf = nullptr;
+    }
+    if (ctx->kv_ctx) {
+        ggml_free(ctx->kv_ctx);
+        ctx->kv_ctx = nullptr;
+    }
+    ctx->kv_k = nullptr;
+    ctx->kv_v = nullptr;
+    ctx->kv_max_ctx = 0;
+    ctx->kv_n_used = 0;
+
     const auto& hp = ctx->model.hparams;
     const int n_layers = (int)hp.llm_layers;
     const int n_kv = (int)hp.llm_n_kv_heads;
@@ -1254,6 +1269,8 @@ extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_c
 
     struct ggml_init_params kv_params = {2 * ggml_tensor_overhead(), nullptr, true};
     ctx->kv_ctx = ggml_init(kv_params);
+    if (!ctx->kv_ctx)
+        return false;
     ctx->kv_k = ggml_new_tensor_4d(ctx->kv_ctx, kv_type, hd, max_ctx, n_kv, n_layers);
     ctx->kv_v = ggml_new_tensor_4d(ctx->kv_ctx, kv_type, hd, max_ctx, n_kv, n_layers);
     ggml_set_name(ctx->kv_k, "kv_k");
@@ -1264,6 +1281,8 @@ extern "C" bool moss_diarize_kv_init(struct moss_diarize_context* ctx, int max_c
         fprintf(stderr, "moss_diarize: kv alloc failed for max_ctx=%d\n", max_ctx);
         ggml_free(ctx->kv_ctx);
         ctx->kv_ctx = nullptr;
+        ctx->kv_k = nullptr;
+        ctx->kv_v = nullptr;
         return false;
     }
     ctx->kv_max_ctx = max_ctx;
@@ -1558,6 +1577,9 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
     ggml_set_name(e.causal_mask, "decode_causal_mask");
     ggml_set_input(e.causal_mask);
 
+    const char* bname_dec = ggml_backend_name(ctx->backend);
+    const bool is_cuda_dec = (bname_dec && std::strncmp(bname_dec, "CUDA", 4) == 0);
+
     ggml_tensor* cur = ggml_get_rows(e.ctx0, llm.embed_w, e.token_ids);
 
     for (int il = 0; il < n_layers; il++) {
@@ -1646,8 +1668,6 @@ static moss_decode_entry* moss_get_or_build_decode_step(moss_diarize_context* ct
             ggml_view_4d(e.ctx0, sr_k, head_dim, lk, n_kv_heads, batch_b, k_dst->nb[1], k_dst->nb[2], k_dst->nb[3], 0);
         ggml_tensor* v_read =
             ggml_view_4d(e.ctx0, sr_v, head_dim, lk, n_kv_heads, batch_b, v_dst->nb[1], v_dst->nb[2], v_dst->nb[3], 0);
-        const char* bname_dec = ggml_backend_name(ctx->backend);
-        const bool is_cuda_dec = (bname_dec && std::strncmp(bname_dec, "CUDA", 4) == 0);
         if (ggml_is_quantized(k_dst->type) && !is_cuda_dec) {
             k_read = ggml_cast(e.ctx0, k_read, GGML_TYPE_F32);
             v_read = ggml_cast(e.ctx0, v_read, GGML_TYPE_F32);
@@ -2151,12 +2171,17 @@ static bool moss_diarize_beam_batched(moss_diarize_context* ctx, const float* pr
                 const int32_t* ids = step_topk_ids.data() + (size_t)s * (size_t)K;
                 const float* vals = step_topk_vals.data() + (size_t)s * (size_t)K;
                 const float* probs = step_topk_probs.data() + (size_t)s * (size_t)K;
-                int best_k = 0;
-                for (int k = 1; k < K; k++) {
-                    if (vals[k] > vals[best_k])
+                int best_k = -1;
+                for (int k = 0; k < K; k++) {
+                    if (ids[k] < 0 || ids[k] >= V || std::isnan(vals[k])) {
+                        valid = false;
+                        break;
+                    }
+                    if (best_k < 0 || vals[k] > vals[best_k])
                         best_k = k;
                 }
-                if (!(probs[best_k] > 0.0f) || !std::isfinite(probs[best_k]) || !std::isfinite(vals[best_k])) {
+                if (!valid || best_k < 0 || !(probs[best_k] > 0.0f) || probs[best_k] > 1.0001f ||
+                    !std::isfinite(probs[best_k]) || !std::isfinite(vals[best_k])) {
                     valid = false;
                     break;
                 }
@@ -2393,20 +2418,18 @@ static char* moss_diarize_impl(struct moss_diarize_context* ctx, const float* sa
     int max_ctx = n_prompt + max_new;
     if (ctx->kv_k) {
         if (ctx->kv_max_ctx < max_ctx) {
-            if (ctx->kv_buf)
-                ggml_backend_buffer_free(ctx->kv_buf);
-            if (ctx->kv_ctx)
-                ggml_free(ctx->kv_ctx);
-            ctx->kv_buf = nullptr;
-            ctx->kv_ctx = nullptr;
-            ctx->kv_k = nullptr;
-            ctx->kv_v = nullptr;
-            moss_diarize_kv_init(ctx, max_ctx);
+            if (!moss_diarize_kv_init(ctx, max_ctx)) {
+                free(text_embeds);
+                return nullptr;
+            }
         } else {
             moss_diarize_kv_reset(ctx);
         }
     } else {
-        moss_diarize_kv_init(ctx, max_ctx);
+        if (!moss_diarize_kv_init(ctx, max_ctx)) {
+            free(text_embeds);
+            return nullptr;
+        }
     }
 
     int vocab = 0;
@@ -2703,14 +2726,19 @@ extern "C" struct moss_diarize_context* moss_diarize_init_from_file(const char* 
     const char* no_fuse_ffn = std::getenv("CRISPASR_MOSS_DIARIZE_NO_FUSE_FFN");
     if (ctx->backend && !core_cpu_backend::is_cpu(ctx->backend)) {
         auto& blocks = ctx->model.llm.blocks;
-        bool can_fuse_qkv = !(no_fuse_qkv && no_fuse_qkv[0] == '1') && !blocks.empty();
+        bool can_fuse_qkv = !(no_fuse_qkv && no_fuse_qkv[0] == '1') && !blocks.empty() &&
+                            blocks[0].attn_q_w && blocks[0].attn_k_w && blocks[0].attn_v_w;
         if (can_fuse_qkv) {
+            const auto& hp_qkv = ctx->model.hparams;
             ggml_type t0 = blocks[0].attn_q_w->type;
             int64_t hidden = blocks[0].attn_q_w->ne[0];
+            int64_t q_dim = (int64_t)hp_qkv.llm_n_heads * (int64_t)hp_qkv.llm_head_dim;
+            int64_t kv_dim = (int64_t)hp_qkv.llm_n_kv_heads * (int64_t)hp_qkv.llm_head_dim;
             for (const auto& b : blocks) {
                 if (!b.attn_q_w || !b.attn_k_w || !b.attn_v_w || b.attn_q_w->type != t0 ||
                     b.attn_k_w->type != t0 || b.attn_v_w->type != t0 || b.attn_q_w->ne[0] != hidden ||
-                    b.attn_k_w->ne[0] != hidden || b.attn_v_w->ne[0] != hidden) {
+                    b.attn_k_w->ne[0] != hidden || b.attn_v_w->ne[0] != hidden ||
+                    b.attn_q_w->ne[1] != q_dim || b.attn_k_w->ne[1] != kv_dim || b.attn_v_w->ne[1] != kv_dim) {
                     can_fuse_qkv = false;
                     break;
                 }
